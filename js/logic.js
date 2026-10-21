@@ -17,16 +17,17 @@
   /* ── 1. 열 이름 ────────────────────────────────────────────────
      머리행 글자에서 괄호 속(단위)을 떼고, 공백·가운데점 등을 빼고 소문자로 맞춘 뒤 아래 별칭과 비교합니다.
      수강생이 올릴 수 있다고 한 칸: 프레스 종류 · 금형명 · 프레스 누적 타수 · 금형 타수 · 가동 시간 · 전류 · 전압 · 온도 (+ 보유 데이터의 진동)
-     「금형 타수」는 그 행에서 친 횟수로 읽습니다(교체 때 0 으로 돌아가는 누적 카운터라면 열 연결에서 「금형 누적 타수」로 바꿈). */
+     「금형 타수」는 금형 교체 때 0 으로 돌아가는 누적 카운터로 읽습니다(2026-10-21 수강생 로그 실측: 0 → 719 로 오름).
+     그 행에서 친 횟수라면 열 이름을 「타수」로 하거나 열 연결에서 「타수」로 바꿉니다. */
   var FIELDS = [
     { id: 'date', label: '일자(일시)', req: true, aliases: ['일자', '날짜', '일시', '생산일자', '작업일자', '측정일시', '측정일자', '기록일시', '수집일시', 'date', 'datetime', 'timestamp'] },
     { id: 'time', label: '시각', req: false, aliases: ['시각', '측정시각', '기록시각', '수집시각', 'time'] },
     { id: 'press', label: '프레스(설비)', req: true, aliases: ['프레스', '프레스명', '프레스번호', '프레스no', '설비', '설비명', '설비번호', '설비코드', '호기', 'press'] },
     { id: 'pressType', label: '프레스 종류', req: false, aliases: ['프레스종류', '종류', '설비종류', '기종', '프레스기종', '프레스유형', '톤수', 'type'] },
     { id: 'die', label: '금형명', req: false, aliases: ['금형', '금형명', '금형번호', '금형코드', '금형no', 'die', 'mold'] },
-    { id: 'strokes', label: '타수(이 행에서 친 횟수)', req: false, aliases: ['타수', '일타수', '생산타수', '작업타수', '금형타수', 'stroke', 'strokes'] },
+    { id: 'strokes', label: '타수(이 행에서 친 횟수)', req: false, aliases: ['타수', '일타수', '생산타수', '작업타수', 'stroke', 'strokes'] },
     { id: 'pressCum', label: '프레스 누적 타수', req: false, aliases: ['프레스누적타수', '누적타수', '총타수', '설비누적타수', '프레스총타수'] },
-    { id: 'dieCum', label: '금형 누적 타수', req: false, aliases: ['금형누적타수', '금형누적', '금형총타수'] },
+    { id: 'dieCum', label: '금형 (누적) 타수', req: false, aliases: ['금형누적타수', '금형누적', '금형총타수', '금형타수'] },
     { id: 'runHr', label: '가동 시간', req: false, aliases: ['가동시간', '가동', '운전시간', '가동hr', '가동시간hr'] },
     { id: 'current', label: '전류(A)', req: false, aliases: ['전류', '부하전류', '모터전류', '메인모터전류', '전류값', 'current'] },
     { id: 'voltage', label: '전압(V)', req: false, aliases: ['전압', '전압값', 'voltage'] },
@@ -836,7 +837,7 @@
 
   /* ── 15. 저장 형식 ─────────────────────────────────────────── */
   function emptyDb() {
-    return { schemaVersion: SCHEMA_VERSION, records: [], files: [], presses: {}, dies: {}, rules: cleanRules({}), aiNotes: {}, aliases: { press: {}, die: {} }, maskNames: true, sample: false };
+    return { schemaVersion: SCHEMA_VERSION, records: [], files: [], presses: {}, dies: {}, rules: cleanRules({}), aiNotes: {}, aliases: { press: {}, die: {} }, maskNames: true, sample: false, spc: {}, rawFiles: [] };
   }
   function restoreDb(o) {
     var db = emptyDb();
@@ -853,6 +854,9 @@
     }
     if (o.maskNames === false) db.maskNames = false;
     db.sample = !!o.sample;
+    if (o.spc && typeof o.spc === 'object') db.spc = o.spc;
+    if (Array.isArray(o.rawFiles)) db.rawFiles = o.rawFiles;
+    if (o.sampleKind === 'raw') db.sampleKind = 'raw';
     return db;
   }
 

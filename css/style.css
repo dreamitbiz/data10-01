@@ -392,6 +392,39 @@ svg.chart .bar { opacity: .95; }
 .legend .sw-warn { background: repeating-linear-gradient(90deg, var(--lv-warn-line) 0 2px, transparent 2px 5px); height: 3px; }
 .legend .sw-zone { background: #eef3fb; border: 1px solid #c9d6ea; }
 
+/* ── 2차: 실시간 관리도(2초 센서 로그) ── */
+.seg-sm { gap: 6px; }
+.seg-sm .btn.on, .seg-sm .btn[aria-pressed="true"] { background: var(--primary); border-color: var(--primary); color: var(--on-primary); font-weight: 700; }
+.spc-controls .field { margin-top: 12px; }
+.spc-controls .btn-row input[type="datetime-local"] { min-width: 0; max-width: 100%; }
+.progress { font-weight: 700; color: var(--primary-dark); }
+.lastcards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+.lastcard { background: var(--surface); border: 1px solid var(--line); border-top: 4px solid var(--lv-none); border-radius: 12px; padding: 12px 14px; min-width: 0; }
+.lastcard.lv-ok { border-top-color: var(--lv-ok); } .lastcard.lv-warn { border-top-color: var(--lv-warn-line); } .lastcard.lv-bad { border-top-color: var(--lv-bad); }
+.lastcard .lc-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 8px; }
+.lastcard .k { font-weight: 800; }
+.lastcard .v { font-size: 1.5rem; font-weight: 800; font-variant-numeric: tabular-nums; }
+.lastcard .v small { font-size: .85rem; color: var(--muted); font-weight: 600; }
+.lastcard .note { font-size: .82rem; margin: 0; }
+.spc-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
+.spc-charts .fig .note { font-size: .82rem; margin: 4px 0 0; }
+svg.chart .base-zone { fill: #eef3fb; }
+svg.chart .spc-ln { stroke-width: 1.2; }
+svg.chart .spc-band { stroke-width: 1; opacity: .28; fill: none; }
+svg.chart .viol { stroke: var(--surface); stroke-width: 1; }
+svg.chart .lim-label { font-size: 11px; }
+svg.chart .lim-label.bad { fill: var(--lv-bad); font-weight: 700; }
+.legend .sw-bad { background: var(--lv-bad); border-radius: 50%; }
+#spcRules .opt-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr)); }
+#spcRules .opt { min-width: 0; }
+.field .opt input[type="checkbox"] { width: 18px; height: 18px; flex: none; padding: 0; }
+ul.explain { padding-left: 1.2em; }
+ul.explain li { margin-bottom: 4px; }
+h2.sec .dp-more { font-size: .85rem; font-weight: 600; margin-left: 10px; }
+@media (max-width: 1100px) { .spc-charts { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 900px) { .lastcards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 420px) { .lastcards { grid-template-columns: minmax(0, 1fr); } }
+
 /* 표가 넓은 화면에서 숫자 칸이 줄바꿈되지 않게, 좁은 화면은 표 안쪽 가로 스크롤 */
 table.list.dies td { white-space: nowrap; }
 @media (max-width: 640px) {

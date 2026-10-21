@@ -164,5 +164,99 @@
     f.appendChild(sensorChart(opts));
     return f;
   }
-  root.PressCharts = { chart: chart, figure: figure, sensorChart: sensorChart, sensorFigure: sensorFigure };
+
+  /* 2초 로그 관리도(Shewhart) — 시각을 가로축으로, 중심선(CL)·±3σ 관리선(UCL/LCL)·±2σ 경고선, 기준 구간 띠, 이탈점 빨간 점.
+     opts: { ds: PressSPC.downsample 결과, lim:{center,ucl,lcl,uwl,lwl}|null, base:{from,to}, from, to, warn, unit, color, title, gapSec } */
+  function hm(sec, withDay) {
+    var d = new Date(sec * 1000), t = ('0' + d.getUTCHours()).slice(-2) + ':' + ('0' + d.getUTCMinutes()).slice(-2);
+    return withDay ? (d.getUTCMonth() + 1) + '/' + d.getUTCDate() + ' ' + t : t;
+  }
+  function stamp(sec) { var d = new Date(sec * 1000); return d.toISOString().slice(0, 19).replace('T', ' '); }
+  function spcChart(opts) {
+    var W = 720, H = 250, padL = 56, padR = 74, padT = 12, padB = 30;
+    var ds = opts.ds, lim = opts.lim, unit = opts.unit || '', color = opts.color || 'var(--series-1)';
+    var svg = el('svg', { viewBox: '0 0 ' + W + ' ' + H, class: 'chart spc', role: 'img', 'aria-label': opts.title || '' });
+    var pts = ds.raw ? ds.points : ds.buckets;
+    if (!pts.length) { svg.appendChild(el('text', { x: W / 2, y: H / 2, 'text-anchor': 'middle', class: 'tick' }, '이 구간에 값이 없습니다')); return svg; }
+    var x0 = isFinite(opts.from) ? opts.from : ds.t0, x1 = isFinite(opts.to) ? opts.to : ds.t1; if (x1 <= x0) x1 = x0 + 1;
+    var lo = Infinity, hi = -Infinity;
+    pts.forEach(function (p) { var a = ds.raw ? p.v : p.min, b = ds.raw ? p.v : p.max; if (a < lo) lo = a; if (b > hi) hi = b; });
+    ds.viol.forEach(function (p) { if (p.v < lo) lo = p.v; if (p.v > hi) hi = p.v; });
+    if (lim) { lo = Math.min(lo, lim.lcl); hi = Math.max(hi, lim.ucl); }
+    var span = hi - lo || Math.abs(hi) * 0.1 || 1; lo -= span * 0.06; hi += span * 0.06;
+    var plotW = W - padL - padR, plotH = H - padT - padB;
+    function X(t) { return padL + (t - x0) / (x1 - x0) * plotW; }
+    function Y(v) { return padT + (hi - v) / (hi - lo) * plotH; }
+    var clip = 'c' + Math.random().toString(36).slice(2, 8);
+    var defs = el('defs'); var cp = el('clipPath', { id: clip }); cp.appendChild(el('rect', { x: padL, y: padT, width: plotW, height: plotH })); defs.appendChild(cp); svg.appendChild(defs);
+    if (opts.base && isFinite(opts.base.from) && opts.base.to >= x0 && opts.base.from <= x1) {
+      var bx = Math.max(padL, X(opts.base.from)), bx2 = Math.min(padL + plotW, X(opts.base.to));
+      svg.appendChild(el('rect', { x: bx, y: padT, width: Math.max(2, bx2 - bx), height: plotH, class: 'base-zone' }));
+      svg.appendChild(el('text', { x: bx + 4, y: padT + 14, class: 'tick' }, '기준 구간'));
+    }
+    for (var g = 0; g <= 4; g++) {
+      var gv = lo + (hi - lo) * g / 4, gy = Y(gv);
+      svg.appendChild(el('line', { x1: padL, x2: padL + plotW, y1: gy, y2: gy, class: g === 0 ? 'axis' : 'grid' }));
+      svg.appendChild(el('text', { x: padL - 6, y: gy + 4, 'text-anchor': 'end', class: 'tick' }, fmtV(gv, span)));
+    }
+    var withDay = Math.floor(x0 / 86400) !== Math.floor(x1 / 86400), nT = 5;
+    for (var t = 0; t <= nT; t++) {
+      var tv = x0 + (x1 - x0) * t / nT;
+      svg.appendChild(el('text', { x: padL + plotW * t / nT, y: H - 10, 'text-anchor': t === 0 ? 'start' : t === nT ? 'end' : 'middle', class: 'tick' }, hm(tv, withDay)));
+    }
+    var gr = el('g', { 'clip-path': 'url(#' + clip + ')' });
+    var gapSec = opts.gapSec || 30, d = '', pen = false, prevT = null;
+    if (ds.raw) {
+      pts.forEach(function (p) {
+        if (prevT != null && p.t - prevT > gapSec) pen = false;
+        d += (pen ? 'L' : 'M') + X(p.t).toFixed(1) + ' ' + Y(p.v).toFixed(1); pen = true; prevT = p.t;
+      });
+      gr.appendChild(el('path', { d: d, class: 'ln spc-ln', style: 'stroke:' + color }));
+    } else {
+      var w = (ds.t1 - ds.t0) / Math.max(1, ds.buckets.length), band = '';
+      pts.forEach(function (b) { var x = X(b.t).toFixed(1); band += 'M' + x + ' ' + Y(b.max).toFixed(1) + 'V' + Y(b.min).toFixed(1); });
+      gr.appendChild(el('path', { d: band, class: 'spc-band', style: 'stroke:' + color }));
+      pts.forEach(function (b) {
+        if (prevT != null && b.t - prevT > Math.max(gapSec, w * 3)) pen = false;
+        d += (pen ? 'L' : 'M') + X(b.t).toFixed(1) + ' ' + Y(b.mean).toFixed(1); pen = true; prevT = b.t;
+      });
+      gr.appendChild(el('path', { d: d, class: 'ln spc-ln', style: 'stroke:' + color }));
+    }
+    svg.appendChild(gr);
+    if (lim) {
+      var lines = [['ucl', 'lim', 'UCL'], ['lcl', 'lim', 'LCL'], ['center', 'center', 'CL']];
+      if (opts.warn) lines.push(['uwl', 'lim-warn', '+2σ'], ['lwl', 'lim-warn', '−2σ']);
+      lines.forEach(function (x) {
+        var y = Y(lim[x[0]]);
+        var ln = el('line', { x1: padL, x2: padL + plotW, y1: y, y2: y, class: x[1] });
+        ln.appendChild(el('title', null, x[2] + ' ' + fmtV(lim[x[0]], span) + unit));
+        svg.appendChild(ln);
+        if (x[1] !== 'lim-warn') svg.appendChild(el('text', { x: padL + plotW + 4, y: y + 4, class: 'tick lim-label' + (x[1] === 'lim' ? ' bad' : '') }, x[2] + ' ' + fmtV(lim[x[0]], span)));
+      });
+    }
+    ds.viol.forEach(function (p) {
+      var c = el('circle', { cx: X(p.t), cy: Y(p.v), r: 3.5, class: 'dot-bad viol' });
+      c.appendChild(el('title', null, stamp(p.t) + ' · ' + fmtV(p.v, span) + unit));
+      svg.appendChild(c);
+    });
+    return svg;
+  }
+  function fmtV(v, span) {
+    if (v == null || !isFinite(v)) return '-';
+    var d = span < 0.5 ? 3 : span < 5 ? 2 : span < 50 ? 1 : 0;
+    return Number(v.toFixed(d)).toLocaleString('ko-KR', { minimumFractionDigits: d, maximumFractionDigits: d });
+  }
+  function spcFigure(title, opts) {
+    var f = document.createElement('figure'); f.className = 'fig';
+    var cap = document.createElement('figcaption'); cap.textContent = title; f.appendChild(cap);
+    opts.title = title;
+    var lg = document.createElement('div'); lg.className = 'legend';
+    lg.innerHTML = '<span class="lg"><i style="background:' + (opts.color || 'var(--series-1)') + '"></i>' + (opts.ds.raw ? '측정값' : '측정값(칸 평균 · 옅은 세로줄 = 칸 최소~최대)') + '</span>' +
+      (opts.lim ? '<span class="lg"><i class="sw-center"></i>중심선</span><span class="lg"><i class="sw-lim"></i>±3σ 관리선</span>' + (opts.warn ? '<span class="lg"><i class="sw-warn"></i>±2σ 경고선</span>' : '') : '') +
+      '<span class="lg"><i class="sw-bad"></i>이탈점</span><span class="lg"><i class="sw-zone"></i>기준 구간</span>';
+    f.appendChild(lg);
+    f.appendChild(spcChart(opts));
+    return f;
+  }
+  root.PressCharts = { chart: chart, figure: figure, sensorChart: sensorChart, sensorFigure: sensorFigure, spcChart: spcChart, spcFigure: spcFigure };
 })(window);
