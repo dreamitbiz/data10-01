@@ -659,6 +659,8 @@ test('실시간 받기 형식 — {rows}·배열·한 행·NDJSON·CSV(영어·�
   assert.equal(LV.parsePayload(JSON.stringify([{ press: 'P1' }, { time: 'x', press: 'P1' }])).bad, 2);
   assert.equal(LV.fillUrl('http://h/api?since={since}', P.parseStamp('2026-10-27 10:00:02')), 'http://h/api?since=2026-10-27%2010%3A00%3A02');
   assert.equal(LV.fillUrl('http://h/api', 5), 'http://h/api');
+  assert.ok(LV.isLocalUrl('http://localhost:8787/api') && LV.isLocalUrl('http://192.168.0.5/x') && LV.isLocalUrl('http://172.20.1.1/') && LV.isLocalUrl('http://[::1]:80/'));
+  assert.ok(!LV.isLocalUrl('https://relay.example.com/api') && !LV.isLocalUrl('http://172.40.1.1/'));
 });
 test('실시간 모아 두기 — 시각순·같은 시각 한 번·지난 시각 건너뜀·시간 틈 셈·최근 N시간만, spc.js 시계열로', () => {
   const b = LV.createBuffer({ keepSec: 3600 });

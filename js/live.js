@@ -143,6 +143,10 @@
   /* ── 받는 길(시뮬레이터 · HTTP 주소 · WebSocket) ────────────────
      handlers: onRows(rows, info) · onStatus({ state, msg }) — state: 'connecting' | 'live' | 'error' | 'stopped'
      setTimeout·fetch·WebSocket 을 전역에서 가져오므로 node(18+)에서도 같은 코드로 시험할 수 있습니다 */
+  function isLocalUrl(url) {
+    var m = /^\w+:\/\/(\[[^\]]+\]|[^/:?#]+)/.exec(String(url || '')), host = m ? m[1].toLowerCase() : '';
+    return /^(localhost|127\.|0\.0\.0\.0|\[::1\]|10\.|192\.168\.|169\.254\.)/.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host) || /\.local$/.test(host);
+  }
   function fillUrl(url, since) {
     var s = isFinite(since) ? P.stampText(since) : '';
     if (/\{since\}/.test(url)) return url.replace(/\{since\}/g, encodeURIComponent(s));
@@ -201,7 +205,11 @@
             if (!running) return;
             info.errors++;
             var msg = e && e.name === 'AbortError' ? '응답 없음(시간 초과)' : (e && e.message) || String(e);
-            if (/Failed to fetch|NetworkError|Load failed|fetch failed/i.test(msg)) msg += ' — 주소·서버 실행·CORS(Access-Control-Allow-Origin) 설정을 확인해 주세요';
+            if (/Failed to fetch|NetworkError|Load failed|fetch failed/i.test(msg)) {
+              msg += ' — 주소·서버 실행·CORS(Access-Control-Allow-Origin) 설정을 확인해 주세요';
+              // 공개 https 페이지 → 내 PC·사내망 주소: 브라우저가 「로컬 네트워크 접근」 허락을 따로 받습니다(Chrome 등)
+              if (G.location && G.location.protocol === 'https:' && isLocalUrl(cfg.url)) msg += '. 공개 페이지에서 내 PC·사내망 주소로 받으려면 브라우저의 「로컬 네트워크 접근」을 허용해야 합니다(주소창 왼쪽 아이콘 → 사이트 설정). 가장 확실한 길은 중계 서버 주소(예: http://localhost:8787/)로 이 페이지를 여는 것입니다';
+            }
             info.lastErr = msg; status('error', msg);
           })
           .then(function () { if (running && my === seq) later(poll, Math.max(0, every - (Date.now() - t0))); });
@@ -238,5 +246,5 @@
     };
   }
 
-  return { CH: CH, keyMap: keyMap, toSec: toSec, normalize: normalize, csvToObjects: csvToObjects, parsePayload: parsePayload, createBuffer: createBuffer, fillUrl: fillUrl, createSource: createSource };
+  return { CH: CH, isLocalUrl: isLocalUrl, keyMap: keyMap, toSec: toSec, normalize: normalize, csvToObjects: csvToObjects, parsePayload: parsePayload, createBuffer: createBuffer, fillUrl: fillUrl, createSource: createSource };
 });
