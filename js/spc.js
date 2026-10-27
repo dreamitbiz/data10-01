@@ -269,7 +269,7 @@
     stopSec: 60,       // 타수가 이만큼 안 오르면 정지(기준 사이클의 6배)
     gapSec: 30,        // 기록 간격이 이보다 길면 기록 끊김(2초 로그 기준)
     method: 'sd',      // 'sd' 표본 표준편차 · 'mr' 이동범위 MR̄/1.128
-    baseMode: 'firstN',// 'firstN' 처음 N개 · 'range' 기준 기간
+    baseMode: 'all',   // 'all' 데이터가 있는 전체 구간(3차 기본 — 수강생 결정 10-27) · 'firstN' 처음 N개 · 'range' 기준 기간
     baseN: 1800,       // 처음 1,800개 = 2초 간격 1시간
     baseFrom: '', baseTo: '',
     warnLines: true,   // ±2σ 경고선
@@ -284,7 +284,7 @@
     n('cycleSec', 1, 3600); n('stopSec', 2, 86400); n('gapSec', 2, 86400); n('baseN', 10, 10000000); n('k', 1, 6); n('kWarn', 0.5, 6);
     if (o.kWarn > o.k) o.kWarn = o.k;
     if (p.method === 'sd' || p.method === 'mr') o.method = p.method;
-    if (p.baseMode === 'firstN' || p.baseMode === 'range') o.baseMode = p.baseMode;
+    if (p.baseMode === 'all' || p.baseMode === 'firstN' || p.baseMode === 'range') o.baseMode = p.baseMode;
     if (typeof p.baseFrom === 'string') o.baseFrom = p.baseFrom;
     if (typeof p.baseTo === 'string') o.baseTo = p.baseTo;
     if (p.warnLines === false) o.warnLines = false;
@@ -422,9 +422,19 @@
     flush();
     return { t: Float64Array.from(ts), v: Float32Array.from(vs), n: ts.length, groupSec: groupSec };
   }
-  /* 기준 구간(시각 범위) — 처음 N개(정지 제외를 켰으면 정지 아닌 2초 값만 셈) 또는 기준 기간 */
+  /* 기준 구간(시각 범위) — 전체 구간(기본) · 처음 N개(정지 제외를 켰으면 정지 아닌 2초 값만 셈) · 기준 기간 */
   function baseRange(s, info, opts, dieIdx) {
     var O = cleanOpts(opts);
+    if (O.baseMode === 'all') {
+      var a0 = NaN, a1 = NaN, an = 0;
+      for (var q = 0; q < s.n; q++) {
+        if (dieIdx != null && dieIdx >= 0 && s.die[q] !== dieIdx) continue;
+        if (O.excludeStops && info && info.counted && info.stopped[q]) continue;
+        if (!an) a0 = s.t[q];
+        a1 = s.t[q]; an++;
+      }
+      return { from: a0, to: a1, n: an, mode: 'all' };
+    }
     if (O.baseMode === 'range') {
       var a = fromLocalInput(O.baseFrom), b = fromLocalInput(O.baseTo);
       if (isFinite(a) && isFinite(b) && b > a) {
@@ -442,17 +452,24 @@
     }
     return { from: from, to: to, n: got, mode: 'firstN', short: got < O.baseN };
   }
-  function valuesIn(cs, from, to) {
-    var out = [];
-    for (var i = 0; i < cs.n; i++) { var t = cs.t[i]; if (t < from) continue; if (t > to) break; if (!isNaN(cs.v[i])) out.push(cs.v[i]); }
+  /* exclude = [[from,to], …] — 기준에서 뺄 시각 범위(예: 고장 전 구간) */
+  function valuesIn(cs, from, to, exclude) {
+    var out = [], ex = exclude && exclude.length ? exclude : null;
+    for (var i = 0; i < cs.n; i++) {
+      var t = cs.t[i]; if (t < from) continue; if (t > to) break;
+      if (isNaN(cs.v[i])) continue;
+      if (ex) { var skip = false; for (var e = 0; e < ex.length; e++) if (t >= ex[e][0] && t <= ex[e][1]) { skip = true; break; } if (skip) continue; }
+      out.push(cs.v[i]);
+    }
     return out;
   }
-  /* 채널 하나의 관리도 — 기준 구간으로 한계를 잡고, 보는 구간 [from,to] 에 규칙을 적용 */
+  /* 채널 하나의 관리도 — 기준 구간으로 한계를 잡고, 보는 구간 [from,to] 에 규칙을 적용
+     view.lim 을 주면 그 관리 한계를 그대로 씁니다(실시간 연결 — 가져온 로그로 잡은 한계) · view.exclude = 기준에서 뺄 시각 범위 */
   function chartData(s, info, channel, opts, view) {
     var O = cleanOpts(opts); view = view || {};
     var cs = channelSeries(s, info, channel, O, view.dieIdx, view.groupSec || 0);
     var br = baseRange(s, info, O, view.dieIdx);
-    var lim = isFinite(br.from) ? limits(valuesIn(cs, br.from, br.to), O.method, O.k, O.kWarn) : null;
+    var lim = view.lim !== undefined ? view.lim : isFinite(br.from) ? limits(valuesIn(cs, br.from, br.to, view.exclude), O.method, O.k, O.kWarn) : null;
     var from = isFinite(view.from) ? view.from : -Infinity, to = isFinite(view.to) ? view.to : Infinity;
     var i0 = lowerBound(cs.t, from, cs.n), i1 = lowerBound(cs.t, to + 0.5, cs.n);
     var vals = cs.v.subarray(i0, i1);

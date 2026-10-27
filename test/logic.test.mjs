@@ -1,6 +1,7 @@
 // 실행: node test/logic.test.mjs   (의존성 없음 — vendor 의 SheetJS 만 씀)
 // 실제 프레스 로그는 아직 받지 않았습니다. 여기서는 손으로 만든 작은 표와 가상 샘플 90일로 검사합니다.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const L = require('../js/logic.js');
@@ -8,6 +9,9 @@ const Sample = require('../js/sample-data.js');
 const XLSX = require('../vendor/xlsx.full.min.js');
 const AI = require('../js/ai-endpoint.js');
 const P = require('../js/spc.js');
+const D = require('../js/pdm.js');
+const V = require('../js/virtual-data.js');
+const LV = require('../js/live.js');
 
 let passed = 0;
 function test(name, fn) {
@@ -468,11 +472,11 @@ test('관리도 한 장 — 처음 N개 기준, 정지 구간은 뺌, 뒤쪽 이
   const s = loadRaw(rawCsv(1800, { stop: [600, 900] })).res.series.P1;
   s.current[1500] = 120; s.current[700] = 10; // 700 은 정지 구간 안
   const info = P.strokeInfo(s);
-  const d = P.chartData(s, info, 'current', { baseN: 300 }, {});
+  const d = P.chartData(s, info, 'current', { baseMode: 'firstN', baseN: 300 }, {});
   assert.equal(d.base.n, 300); assert.equal(d.count.r1, 1); assert.equal(d.events[0].from, s.t[1500]);
-  const d2 = P.chartData(s, info, 'current', { baseN: 300, excludeStops: false }, {});
+  const d2 = P.chartData(s, info, 'current', { baseMode: 'firstN', baseN: 300, excludeStops: false }, {});
   assert.equal(d2.count.r1, 2);
-  const g = P.chartData(s, info, 'current', { baseN: 300 }, { groupSec: 60 });
+  const g = P.chartData(s, info, 'current', { baseMode: 'firstN', baseN: 300 }, { groupSec: 60 });
   assert.ok(g.cs.n >= 49 && g.cs.n <= 51, 'n ' + g.cs.n); // 1분 평균 60칸 − 정지 10분(빈 칸은 뺌)
 });
 test('원 로그 → 일 집계(기존 일 단위 판정으로) — 타수·가동 시간·센서 평균, 정지 값은 평균에서 뺌', () => {
@@ -495,11 +499,203 @@ test('2초 로그 샘플 — 4대 × 3일, 심어 둔 것(P2 전류 상승·P3 �
   assert.equal(W.P3.w.stops.length, 1); assert.equal(P.stampText(W.P3.w.stops[0].from).slice(0, 15), '2026-10-20 09:5');
   assert.deepEqual(W.P4.info.resets.map(r => r.fromDie + '>' + r.toDie), ['M-07>M-08']);
   assert.ok(W.P1.w.gaps.some(g => g.sec > 800 && g.sec < 1000));
-  const cur = k => P.chartData(W[k].s, W[k].info, 'current', {}, { groupSec: 60 }).count.r1;
+  const FN = { baseMode: 'firstN' }; // 2차 기본(처음 1,800개) 그대로 — 3차 기본은 전체 구간
+  const cur = k => P.chartData(W[k].s, W[k].info, 'current', FN, { groupSec: 60 }).count.r1;
   assert.ok(cur('P2') > 100, 'P2 ' + cur('P2'));
   assert.ok(cur('P1') < 40 && cur('P3') < 40, 'P1 ' + cur('P1') + ' P3 ' + cur('P3'));
-  const p2 = P.chartData(W.P2.s, W.P2.info, 'current', {}, {});
+  const p2 = P.chartData(W.P2.s, W.P2.info, 'current', FN, {});
   assert.ok(p2.events.some(e => P.stampText(e.from).startsWith('2026-10-21 1') && e.side === 'up'));
+});
+
+
+console.log('3차 — 관리선 기준 구간(전체) · 온도 3구간 · 경보 · 리드타임 · 실시간 연결');
+test('관리선 기준 구간 기본 = 데이터가 있는 전체 구간(정지 제외) · 처음 N개·기간 지정도 그대로', () => {
+  assert.equal(P.cleanOpts({}).baseMode, 'all');
+  assert.equal(P.cleanOpts({ baseMode: 'firstN' }).baseMode, 'firstN');
+  const s = loadRaw(rawCsv(1800, { stop: [600, 900] })).res.series.P1, info = P.strokeInfo(s);
+  const br = P.baseRange(s, info, {});
+  assert.equal(br.mode, 'all'); assert.equal(br.from, s.t[0]); assert.equal(br.to, s.t[s.n - 1]);
+  let stopped = 0; for (let i = 0; i < s.n; i++) if (info.stopped[i]) stopped++;
+  assert.equal(br.n, s.n - stopped);
+  // 전체 구간이면 뒤쪽 튐도 σ 에 들어감 — 처음 300개 기준보다 σ 가 큼
+  s.current[1500] = 120;
+  const all = P.chartData(s, info, 'current', {}, {}), first = P.chartData(s, info, 'current', { baseMode: 'firstN', baseN: 300 }, {});
+  assert.ok(all.lim.sigma > first.lim.sigma);
+  // 기준에서 뺄 구간(exclude) · 관리 한계를 그대로 받기(view.lim)
+  const ex = P.chartData(s, info, 'current', {}, { exclude: [[s.t[1490], s.t[1510]]] });
+  assert.ok(ex.lim.sigma < all.lim.sigma);
+  const fixed = P.chartData(s, info, 'current', {}, { lim: first.lim });
+  assert.equal(fixed.lim, first.lim); assert.equal(fixed.count.r1, 1);
+});
+
+/* 가상 더미 데이터 세트 — 한 번만 만들어 여러 시험에서 씀 */
+const VIRT = (() => {
+  const det = L.detectColumns([V.HEAD]), b = P.createRawBuilder(det);
+  const n = V.build(r => b.add(r));
+  const res = b.finish(), infos = {}, zones = {};
+  for (const p in res.series) { infos[p] = P.strokeInfo(res.series[p]); zones[p] = D.zoneCfg(null, D.deriveZones(res.series[p], infos[p]), {}); }
+  return { n, res, series: res.series, infos, zones, events: V.events() };
+})();
+test('가상 더미 데이터 — 3대 × 5일 × 8시간 = 216,000행, 고장 정지·금형 교체(M-05→M-06→M-09)가 로그에 그대로', () => {
+  assert.equal(VIRT.n, 216000); assert.equal(VIRT.res.rows, 216000);
+  assert.deepEqual(Object.keys(VIRT.series), ['P1', 'P2', 'P3']);
+  assert.deepEqual(VIRT.infos.P3.resets.map(r => r.fromDie + '>' + r.toDie), ['M-05>M-06', 'M-06>M-09']);
+  const w1 = P.strokeWindow(VIRT.series.P1, VIRT.infos.P1, 0, VIRT.series.P1.n);
+  assert.ok(w1.stops.some(x => P.stampText(x.from) >= '2026-10-22 14:19:5' && P.stampText(x.from) <= '2026-10-22 14:20:00' && x.sec > 9000), 'P1 고장 정지'); // 마지막 타수(10초 앞)부터 정지
+  assert.equal(VIRT.events.length, 8); assert.ok(VIRT.events.every(e => e.virtual));
+  assert.equal(VIRT.events.filter(e => e.kind === '고장').length, 3);
+  // 같은 씨앗이면 늘 같은 값
+  const again = []; V.build(r => { if (again.length < 3) again.push(r.join('|')); });
+  const first3 = []; V.build(r => { if (first3.length < 3) first3.push(r.join('|')); });
+  assert.deepEqual(again, first3);
+});
+test('온도 3구간 기본값 — 안정 기준 = 이어진 기록 뒤쪽 절반의 중앙값, 예열 끝 −max(3σs,2℃) · 위험 +max(4σs,3℃)', () => {
+  const z = VIRT.zones.P2;
+  assert.ok(Math.abs(z.stable - 47) < 0.3, 'stable ' + z.stable);
+  assert.equal(z.warmTop, 45); assert.equal(z.dangerAt, 50); assert.equal(z.holdSec, 30); assert.equal(z.auto, true);
+  assert.equal(VIRT.zones.P3.warmTop, 40); assert.equal(VIRT.zones.P3.dangerAt, 45);
+  // 설정에서 고친 값이 이김 · 거꾸로 넣은 값은 무시
+  const own = D.zoneCfg({ warmTop: 40, dangerAt: 55, holdSec: 60 }, D.deriveZones(VIRT.series.P2, VIRT.infos.P2), {});
+  assert.equal(own.warmTop, 40); assert.equal(own.dangerAt, 55); assert.equal(own.holdSec, 60); assert.equal(own.auto, false);
+  assert.equal(D.zoneCfg({ warmTop: 50, dangerAt: 40 }, null, {}), null);
+  assert.equal(D.classify(44.9, z), 0); assert.equal(D.classify(45, z), 1); assert.equal(D.classify(50, z), 1); assert.equal(D.classify(50.01, z), 2); assert.equal(D.classify(NaN, z), -1);
+});
+test('온도 3구간 — 구간별 시간 합 = 기록된 시간, 예열은 아침·점심 뒤 10번(20~40분), P2 과열은 10/21 14시대 위험 경보 1번', () => {
+  const s = VIRT.series.P2, zw = D.zoneWindow(s, VIRT.infos.P2, VIRT.zones.P2, 0, s.n);
+  assert.equal(zw.sec[0] + zw.sec[1] + zw.sec[2], zw.total);
+  assert.ok(Math.abs(zw.total - (5 * 8 * 3600 - 10 * 2)) < 100, 'total ' + zw.total);
+  assert.equal(zw.warmups.length, 10);
+  assert.ok(zw.warmups.every(w => w.reached && w.sec > 15 * 60 && w.sec < 45 * 60), zw.warmups.map(w => w.sec).join(','));
+  const al = zw.dangers.filter(d => d.alarm);
+  assert.equal(al.length, 1); assert.ok(P.stampText(al[0].from).startsWith('2026-10-21 14:'), P.stampText(al[0].from));
+  assert.ok(al[0].peak > 55);
+  // 다른 두 대는 위험 경보 없음
+  for (const p of ['P1', 'P3']) assert.equal(D.zoneWindow(VIRT.series[p], VIRT.infos[p], VIRT.zones[p], 0, VIRT.series[p].n).dangers.filter(d => d.alarm).length, 0, p);
+  // 위험에 머문 시간이 holdSec 보다 짧으면 경보 아님
+  const t = Float64Array.from([0, 2, 4, 6, 8, 10, 12, 14]), temp = Float32Array.from([47, 51, 51, 51, 47, 51, 51, 47]);
+  const tiny = { n: 8, t, temp }, zz = { warmTop: 45, dangerAt: 50, holdSec: 4 };
+  const w = D.zoneWindow(tiny, null, zz, 0, 8);
+  assert.deepEqual(w.dangers.map(d => [d.sec, d.alarm]), [[4, true], [2, false]]);
+});
+test('경보 — 10분 안에 ±3σ 밖 5번이어야 경보, 이어지면 한 번으로, 예열 중 이탈은 뺌', () => {
+  const t = Float64Array.from({ length: 2000 }, (_, i) => i * 2), v = new Float32Array(2000), f = new Uint8Array(2000);
+  [10, 50, 90, 130].forEach(i => { f[i] = 1; v[i] = 4; }); // 4번 — 경보 아님
+  const lim = { center: 0, sigma: 1 };
+  assert.equal(D.alarmEpisodes(t, v, f, 0, lim, {}).length, 0);
+  f[170] = 1; v[170] = 5; // 5번째(첫 점에서 320초 뒤) — 경보
+  let e = D.alarmEpisodes(t, v, f, 0, lim, {});
+  assert.equal(e.length, 1); assert.equal(e[0].from, 20); assert.equal(e[0].trigger, 340); assert.equal(e[0].z, 5);
+  [400, 450].forEach(i => { f[i] = 1; v[i] = 3.5; }); // 10분 안에 이어짐 — 같은 경보
+  e = D.alarmEpisodes(t, v, f, 0, lim, {});
+  assert.equal(e.length, 1); assert.equal(e[0].to, 900); assert.equal(e[0].n, 7);
+  assert.equal(D.alarmEpisodes(t, v, f, 0, lim, { minCount: 8 }).length, 0);
+  // 예열 중(온도 < 예열 끝) 이탈은 지움
+  const s = { n: 3, t: Float64Array.from([0, 2, 4]), temp: Float32Array.from([30, 46, 47]) };
+  const fl = Uint8Array.from([1, 1, 0]);
+  assert.equal(D.maskWarm(s, { warmTop: 45, dangerAt: 50 }, { t: s.t }, fl, 0), 1);
+  assert.deepEqual([...fl], [0, 1, 0]);
+});
+test('고장 전 살펴볼 구간 — 앞 24시간, 같은 프레스의 앞선 고장·정비가 있으면 그 뒤부터', () => {
+  const w = D.failureWindows(VIRT.events, {});
+  assert.deepEqual(w.map(x => x.press), ['P2', 'P1', 'P3']);
+  assert.equal(P.stampText(w[0].from), '2026-10-20 16:10:00');
+  assert.equal(P.stampText(w[1].from), '2026-10-21 14:20:00');
+  assert.equal(P.stampText(w[2].from), '2026-10-22 11:10:00');
+  assert.equal(P.stampText(D.failureWindows(VIRT.events, { lookbackH: 48 })[2].from), '2026-10-22 07:30:00'); // 48시간이면 P3 정기 점검 뒤부터
+  assert.equal(w[1].after - w[1].at, 160 * 60);
+});
+test('리드타임 — 가상 고장 3건 모두 고장 전에 경보: P2 온도(위험 구간)가 먼저, P1 전류·진동, P3 전류 튐 — 타수도 셈', () => {
+  const a = D.leadAnalysis({ series: VIRT.series, infos: VIRT.infos, events: VIRT.events, opts: {}, zones: VIRT.zones, rule: {} });
+  assert.equal(a.stats.failures, 3); assert.equal(a.stats.detected, 3);
+  const f = Object.fromEntries(a.failures.map(x => [x.press, x]));
+  assert.equal(f.P2.first.ch, 'temp'); assert.ok(f.P2.lead > 3600 && f.P2.lead < 2 * 3600, 'P2 ' + f.P2.lead);
+  assert.ok(f.P1.byChannel.vib && f.P1.byChannel.current, 'P1 진동·전류');
+  assert.ok(f.P1.lead > 2 * 3600 && f.P1.lead < 8 * 3600, 'P1 ' + f.P1.lead);
+  assert.equal(f.P3.first.ch, 'current'); assert.ok(f.P3.lead > 3600 && f.P3.lead < 3 * 3600, 'P3 ' + f.P3.lead);
+  // 타수 = 첫 경보부터 고장까지 오른 타수(10초 1타 → 시간당 360타 안팎)
+  assert.ok(Math.abs(f.P2.strokes - f.P2.lead / 10) < 30, 'P2 타수 ' + f.P2.strokes);
+  assert.ok(a.stats.falseAlarms < 15, '헛경보 ' + a.stats.falseAlarms);
+  assert.equal(a.stats.preAlarms, a.alarms.filter(x => x.cls === 'pre').length);
+  // 고장 전 구간을 기준에서 빼면 σ 가 작아져 P1 진동을 훨씬 먼저 잡음(대신 헛경보가 늚)
+  const b = D.leadAnalysis({ series: VIRT.series, infos: VIRT.infos, events: VIRT.events, opts: {}, zones: VIRT.zones, rule: {}, excludePre: true });
+  const g = Object.fromEntries(b.failures.map(x => [x.press, x]));
+  assert.ok(g.P1.byChannel.vib.lead > f.P1.byChannel.vib.lead + 6 * 3600, 'P1 진동 ' + g.P1.byChannel.vib.lead + ' vs ' + f.P1.byChannel.vib.lead);
+  assert.ok(b.stats.falseAlarms > a.stats.falseAlarms);
+  // 고장 뒤(정지 시간 + 10분 안)에 울린 경보는 「고장 중·직후」 — 고장 전 경보로 세지 않음
+  const d = D.leadAnalysis({ series: { P2: VIRT.series.P2 }, infos: VIRT.infos, events: [{ at: '2026-10-21 14:00:00', press: 'P2', kind: '고장', downMin: 60 }], opts: {}, zones: VIRT.zones, rule: {} });
+  const hot = d.alarms.find(x => x.ch === 'temp');
+  assert.equal(hot.cls, 'during');
+  assert.ok(!d.failures[0].first || d.failures[0].first.trigger < d.failures[0].at);
+  // 이력이 없으면 고장 0건, 경보는 모두 헛경보 후보
+  const c = D.leadAnalysis({ series: { P2: VIRT.series.P2 }, infos: VIRT.infos, events: [], opts: {}, zones: VIRT.zones, rule: {} });
+  assert.equal(c.stats.failures, 0); assert.ok(c.alarms.length && c.alarms.every(x => x.cls === 'false'));
+});
+test('이력 표 — 엑셀·CSV 머리행(일시·프레스·구분·내용·메모·정지(분)·가상) 주고받기, 구분 낱말 정리', () => {
+  const r = D.eventsFromAoa(D.eventsToAoa(VIRT.events));
+  assert.equal(r.events.length, 8); assert.ok(r.events.every(e => e.virtual));
+  assert.deepEqual(r.events.map(e => e.kind), VIRT.events.map(e => e.kind));
+  const x = D.eventsFromAoa([['■ 설비 이력'], ['발생 일시', '설비', '유형', '고장 내용', '비고', '정지시간'], ['2026-10-01 09:00', 'P9', '돌발 고장', '모터 과열', '', 30], ['', 'P9', '정비', '', '', ''], ['2026-10-02 08:00', 'P9', '오버홀', '', '', '']]);
+  assert.equal(x.events.length, 2); assert.equal(x.skipped, 1);
+  assert.equal(x.events[0].kind, '고장'); assert.equal(x.events[0].at, '2026-10-01 09:00:00'); assert.equal(x.events[0].downMin, 30); assert.equal(x.events[1].kind, '오버홀');
+  assert.ok(D.eventsFromAoa([['a', 'b']]).error);
+});
+test('실시간 받기 형식 — {rows}·배열·한 행·NDJSON·CSV(영어·한글 머리)·유닉스 시각, 빈 rows 는 오류 아님', () => {
+  const row = { time: '2026-10-27 10:00:02', press: 'P1', die: 'M-01', pressCum: 10, dieCum: 2, current: 85.2, voltage: 380.9, temp: 44.8, vib: 2.03 };
+  let r = LV.parsePayload(JSON.stringify({ rows: [row] }), 'application/json');
+  assert.equal(r.rows.length, 1); assert.equal(r.rows[0].t, P.parseStamp('2026-10-27 10:00:02')); assert.equal(r.rows[0].current, 85.2); assert.equal(r.rows[0].pc, 10);
+  assert.equal(LV.parsePayload(JSON.stringify([row, row])).rows.length, 2);
+  assert.equal(LV.parsePayload(JSON.stringify(row)).rows.length, 1);
+  assert.equal(LV.parsePayload(JSON.stringify(row) + '\n' + JSON.stringify(row)).rows.length, 2);
+  r = LV.parsePayload('{"rows":[]}'); assert.equal(r.rows.length, 0); assert.ok(!r.error);
+  assert.ok(LV.parsePayload('{"rows": [').error);
+  assert.ok(LV.parsePayload('{"hello": 1}').error);
+  const sample = JSON.parse(fs.readFileSync(new URL('../tools/sample-rows.json', import.meta.url), 'utf8'));
+  assert.equal(LV.parsePayload(JSON.stringify(sample)).rows.length, 9);
+  assert.equal(LV.parsePayload(fs.readFileSync(new URL('../tools/sample-rows.csv', import.meta.url), 'utf8'), 'text/csv').rows.length, 9);
+  r = LV.parsePayload('"일자","프레스","금형명","프레스 누적 타수","금형 타수","전류(A)","전압(V)","온도(℃)","진동(mm/s)"\n"2026-10-27 10:00:04","P2","M-03","5","1","90.1","380","47","2.2"\n', 'text/csv');
+  assert.equal(r.rows.length, 1); assert.equal(r.rows[0].press, 'P2'); assert.equal(r.rows[0].temp, 47); assert.equal(r.rows[0].dc, 1);
+  const ms = Date.UTC(2026, 9, 27, 1, 0, 2); // 이 PC 시간대로 바꿈
+  assert.equal(LV.toSec(ms), V.wallNow(ms)); assert.equal(LV.toSec(ms / 1000), V.wallNow(ms));
+  assert.equal(LV.parsePayload(JSON.stringify([{ press: 'P1' }, { time: 'x', press: 'P1' }])).bad, 2);
+  assert.equal(LV.fillUrl('http://h/api?since={since}', P.parseStamp('2026-10-27 10:00:02')), 'http://h/api?since=2026-10-27%2010%3A00%3A02');
+  assert.equal(LV.fillUrl('http://h/api', 5), 'http://h/api');
+});
+test('실시간 모아 두기 — 시각순·같은 시각 한 번·지난 시각 건너뜀·시간 틈 셈·최근 N시간만, spc.js 시계열로', () => {
+  const b = LV.createBuffer({ keepSec: 3600 });
+  const mk = (t, p = 'P1', v = 1) => ({ t, press: p, type: '', die: 'M-01', pc: t / 10, dc: t / 10, current: v, voltage: 380, temp: 45, vib: 2 });
+  let a = b.append([mk(4), mk(0), mk(2), mk(2), mk(0, 'P2')]);
+  assert.equal(a.added, 4); assert.equal(b.stat.dup, 1);
+  a = b.append([mk(4)]); assert.equal(a.added, 0); assert.equal(b.stat.dup, 2);
+  a = b.append([mk(1)]); assert.equal(b.stat.old, 1);
+  b.append([mk(100)], 30); assert.equal(b.stat.gaps.length, 1); assert.equal(b.stat.gaps[0].sec, 96);
+  const s = b.series('P1');
+  assert.deepEqual([...s.t], [0, 2, 4, 100]); assert.ok(s.current instanceof Float32Array); assert.equal(s.dies[0], 'M-01');
+  assert.equal(P.strokeInfo(s).counted, true);
+  const rows = []; for (let t = 102; t < 102 + 8000; t += 2) rows.push(mk(t));
+  b.append(rows);
+  const s2 = b.series('P1');
+  assert.ok(s2.t[s2.n - 1] - s2.t[0] <= 3600 * 1.3, '최근 1시간 남짓만 ' + (s2.t[s2.n - 1] - s2.t[0]));
+  assert.deepEqual(b.presses(), ['P1', 'P2']);
+});
+test('시뮬레이터 — 앞 30분 채우기(3대 × 900행) 뒤 2초마다 3행, 「온도 넘침」을 넣으면 위험 경보까지 감', () => {
+  const sim = V.createSimulator({ warm: true, seed: 3 }), t0 = V.sec('2026-10-27 09:00:00');
+  const buf = LV.createBuffer();
+  for (let t = t0; t < t0 + 1800; t += 2) buf.append(sim.tick(t));
+  assert.equal(buf.count(), 2700);
+  // 징후를 넣기 전 30분으로 잡은 기준(실시간 화면도 처음 값으로 잡아 고정 — 징후를 따라 움직이지 않게)
+  const s0 = buf.series('P2'), z = D.zoneCfg(null, D.deriveZones(s0, P.strokeInfo(s0)), {});
+  assert.ok(z && Math.abs(z.dangerAt - 50) <= 1, 'dangerAt ' + (z && z.dangerAt));
+  assert.ok(sim.inject('P2', 'heat', t0 + 1800)); assert.ok(!sim.inject('P9', 'heat', 0)); assert.ok(!sim.inject('P1', 'nope', 0));
+  for (let t = t0 + 1800; t < t0 + 3600; t += 2) buf.append(sim.tick(t));
+  const s = buf.series('P2'), info = P.strokeInfo(s);
+  const al = D.pressAlarms(s, info, {}, z, {});
+  assert.ok(al.some(a => a.ch === 'temp' && a.zone), '온도 위험 경보');
+  const s1 = buf.series('P1'), a1 = D.pressAlarms(s1, P.strokeInfo(s1), {}, D.zoneCfg({ warmTop: 43, dangerAt: 48 }, null, {}), {});
+  assert.ok(!a1.some(a => a.ch === 'temp'), 'P1 은 온도 경보 없음');
+  // createSource('sim') — 앞 채우기 행은 prefill 로 표시
+  const got = []; const src = LV.createSource('sim', { prefillMin: 2, startAt: t0 }, { onRows: (r, m) => got.push([r.length, !!m.prefill]) });
+  src.start(); src.stop();
+  assert.deepEqual(got[0], [180, true]); assert.deepEqual(got[1], [3, false]);
 });
 
 console.log('\n' + passed + '개 통과' + (process.exitCode ? ' — 실패가 있습니다' : ''));

@@ -3,8 +3,9 @@
 (function () {
   'use strict';
   var L = window.PressLogic, S = window.PressStore, C = window.PressCharts, AIP = window.AIPanel, P = window.PressSPC, RS = window.PressRaw;
+  var D = window.PressPdM, LV = window.PressLive, VD = window.PressVirtual; // 3차 — 온도 3구간·리드타임 · 실시간 연결 · 가상 더미 데이터
   var db = S.loadDb();
-  var ui = { press: '', month: '', pending: [], errors: [], progress: '', busy: false, spc: { press: '', die: -1, view: 'all', from: '', to: '', group: 0 } };
+  var ui = { press: '', month: '', pending: [], errors: [], progress: '', busy: false, spc: { press: '', die: -1, view: 'all', from: '', to: '', group: 0 }, live: { kind: '', press: '', winMin: 10 } };
   var raw = {};       // 2초 센서 로그 — 프레스마다 시계열(IndexedDB 에 저장, js/rawstore.js)
   var rawInfo = {};   // 프레스마다 타수·정지 계산 캐시
   var rawSaved = null; // true 저장됨 · false 저장 안 됨(메모리만)
@@ -265,6 +266,98 @@
     if (!rawInfo[p] || rawInfo[p].key !== key) { rawInfo[p] = P.strokeInfo(raw[p], O); rawInfo[p].key = key; }
     return rawInfo[p];
   }
+  /* ── 3차: 온도 3구간 · 경보 기준 ─────────────
+     온도 경계(예열 끝·위험 시작)는 설정에서 고친 값(db.zones)이 있으면 그것을, 없으면 가져온 2초 로그(없으면 실시간으로 받은 값)로 잡은 기본값을 씁니다. */
+  var zoneCache = {};
+  function ruleOf() { return D.cleanRule(db.pdm); }
+  function derivedZone(p, s, info) {
+    var ck = p + (s.live ? '#live' : ''), key = s.n + '|' + s.t[0] + '|' + s.t[s.n - 1] + '|' + P.cleanOpts(db.spc).gapSec + '|' + (info && info.key);
+    var c = zoneCache[ck];
+    if (c && c.key === key) return c.z;
+    var z = D.deriveZones(s, info, db.spc);
+    zoneCache[ck] = { key: key, z: z };
+    return z;
+  }
+  function zoneOf(p, s, info) {
+    if (s && s.live && !raw[p]) { // 실시간 — 가져온 로그가 없으면 받기 시작한 처음 10분(300개 이상)으로 잡아 고정(징후를 따라 움직이지 않게)
+      var fr = live.frozen[p] || (live.frozen[p] = {});
+      if (!fr.z && s.n >= 300) fr.z = D.deriveZones(s, info, db.spc);
+      return D.zoneCfg(db.zones[p], fr.z || null, db.pdm);
+    }
+    var base = raw[p] || s, bi = raw[p] ? infoOf(p) : info;
+    return D.zoneCfg(db.zones[p], base && base.n ? derivedZone(p, base, bi) : null, db.pdm);
+  }
+  /* 채널마다 관리도 자료 — 온도는 3구간(위험 점 = 빨간 점), 나머지는 ±3σ. 예열 구간 이탈은 기본으로 뺍니다(설정). view.lims = 채널마다 정해 둔 관리 한계(실시간) */
+  function chartsFor(s, info, O, view, z) {
+    var R = ruleOf();
+    return chansOf(s).map(function (c) {
+      var v = view;
+      if (view.lims && view.lims[c] !== undefined) { v = {}; Object.keys(view).forEach(function (k) { v[k] = view[k]; }); v.lim = view.lims[c]; }
+      var d = P.chartData(s, info, c, O, v), j;
+      if (c === 'temp' && z) {
+        var flags = new Uint8Array(d.values.length), nD = 0;
+        for (j = 0; j < d.values.length; j++) if (D.classify(d.values[j], z) === 2) { flags[j] = D.DANGER_BIT; nD++; }
+        var r = P.rangeIdx(s, view.from, view.to), zw = D.zoneWindow(s, info, z, r[0], r[1], O);
+        d.lim = null; d.flags = flags; d.zone = z; d.zw = zw; d.count = { r1: 0, run9: 0, trend6: 0, two3: 0, danger: nD };
+        d.events = zw.dangers.map(function (x) { return { from: x.from, to: x.to, n: x.n, peak: x.peak, side: 'up', z: NaN, zone: true, alarm: x.alarm, rules: [x.alarm ? '위험 구간 ' + z.holdSec + '초 넘게(경보)' : '위험 구간(짧게)'] }; });
+        return d;
+      }
+      if (d.lim && z && R.excludeWarm) {
+        d.masked = D.maskWarm(s, z, d.cs, d.flags, d.i0);
+        if (d.masked) {
+          d.count = { r1: 0, run9: 0, trend6: 0, two3: 0 };
+          for (j = 0; j < d.flags.length; j++) { var f = d.flags[j]; if (f & 1) d.count.r1++; if (f & 2) d.count.run9++; if (f & 4) d.count.trend6++; if (f & 8) d.count.two3++; }
+          d.events = P.toEvents(d.cs.t, d.values, d.flags, d.lim, Math.max(10, (view.groupSec || 2) * 5), d.i0);
+          if (d.last) for (j = d.values.length - 1; j >= 0; j--) if (!isNaN(d.values[j])) { d.last.flag = d.flags[j]; break; }
+        }
+      }
+      return d;
+    });
+  }
+  /* 이력(고장·정비·금형 교체) → 그래프 세로선 */
+  function marksFor(p) {
+    return (db.events || []).filter(function (e) { return e.press === p; }).map(function (e) {
+      return { t: P.parseStamp(e.at), label: e.kind + ' — ' + (e.part || ''), short: e.kind === '고장' ? '고장' : e.kind === '금형 교체' ? '금형' : '정비', cls: e.kind === '고장' ? 'fail' : e.kind === '금형 교체' ? 'die' : 'maint' };
+    });
+  }
+  function lastCard(d) {
+    var m = CH_META[d.channel], lv = 'none', st = '기준 없음', notes = [];
+    if (d.zone) {
+      var zc = d.last ? D.classify(d.last.v, d.zone) : -1;
+      lv = zc === 2 ? 'bad' : zc === 1 ? 'ok' : 'none'; st = zc < 0 ? '값 없음' : D.ZONES[zc].label;
+      notes.push('예열 끝 ' + fmt(d.zone.warmTop, 1) + ' · 위험 ' + fmt(d.zone.dangerAt, 1) + m.unit);
+      var al = d.events.filter(function (e) { return e.alarm; }).length;
+      notes.push('이 구간 위험 경보 ' + (al ? al + '번' : '없음') + (d.count.danger ? ' · 위험 점 ' + N(d.count.danger) + '개' : ''));
+    } else {
+      if (d.lim && d.last) {
+        var v = d.last.v;
+        if (v > d.lim.ucl || v < d.lim.lcl) { lv = 'bad'; st = '관리선 밖'; }
+        else if (v > d.lim.uwl || v < d.lim.lwl) { lv = 'warn'; st = '경고선 밖'; }
+        else { lv = 'ok'; st = '관리선 안'; }
+      }
+      if (d.lim) notes.push('중심선 ' + fmt(d.lim.center) + ' · 관리선 ' + fmt(d.lim.lcl) + ' ~ ' + fmt(d.lim.ucl));
+      var ev = d.events.length;
+      notes.push('이 구간 이탈 ' + (ev ? ev + '번(' + N(d.count.r1 + d.count.run9 + d.count.trend6 + d.count.two3) + '점)' : '없음') + (d.masked ? ' · 예열 중 ' + N(d.masked) + '점 뺌' : ''));
+    }
+    return h('div', { class: 'lastcard lv-' + lv },
+      h('div', { class: 'lc-top' }, h('span', { class: 'k' }, m.label), h('span', { class: 'pill lv-' + lv }, st)),
+      h('div', { class: 'v' }, d.last ? fmt(d.last.v) : '-', h('small', null, ' ' + m.unit)),
+      h('div', { class: 'note' }, d.last ? P.stampText(d.last.t, 'md') + ':' + P.stampText(d.last.t, 'time').slice(6) : ''),
+      notes.map(function (x) { return h('div', { class: 'note' }, x); }));
+  }
+  function chartFig(d, win, O, group, marks) {
+    var m = CH_META[d.channel];
+    var ds = P.downsample(d.cs.t, d.values, d.flags, d.i0, 600, 2000);
+    var cap = m.label + ' (' + m.unit + ')' + (group ? ' — ' + (group / 60) + '분 평균' : '') +
+      (d.zone ? ' — 3구간 관리선(예열 · 안정 생산 · 위험)' + (d.zone.auto ? ' · 데이터로 잡은 기본값' : ' · 설정한 값')
+        : d.lim ? ' · σ ' + fmt(d.lim.sigma, 4) + (d.lim.method === 'mr' ? ' (MR̄/1.128)' : ' (표본 표준편차)') : ' · 기준 구간 값이 모자라 관리선을 못 그림');
+    var f = C.spcFigure(cap, { ds: ds, lim: d.lim, base: d.base, from: win.from, to: win.to, warn: O.warnLines, unit: m.unit, color: m.color, gapSec: Math.max(O.gapSec, group * 3),
+      zones: d.zone || null, noBase: !!d.zone || O.baseMode === 'all' || !!win.noBase, marks: marks || [] });
+    if (ds.violCount > ds.viol.length) f.appendChild(h('p', { class: 'note' }, (d.zone ? '위험 구간 점이 ' : '이탈점이 ') + N(ds.violCount) + '개라 그래프에는 칸마다 가장 먼 점만 그렸습니다. 전부는 아래 목록·엑셀에 있습니다.'));
+    if (!ds.raw) f.appendChild(h('p', { class: 'note' }, N(d.values.length) + '점을 ' + ds.buckets.length + '칸으로 줄여 그림(칸마다 평균·최소·최대) — ' + (d.zone ? '위험 구간 점' : '이탈점') + '은 줄이지 않고 모두 빨간 점으로 표시. 구간을 좁히면 원값이 그대로 보입니다.'));
+    return f;
+  }
+
   /* 원 로그 → 하루 묶음(프레스·날짜·금형) — 기존 금형·오버홀·「최근 14일 vs 앞 42일」 판정이 이어서 씁니다 */
   function rebuildDaily(presses) {
     presses.forEach(function (p) {
@@ -293,6 +386,31 @@
       }).then(function () { location.hash = '#/spc'; });
     }, 30);
   }
+  function loadVirtual() {
+    toast('가상 더미 데이터를 만드는 중입니다(프레스 3대 × 5일, 216,000행 + 고장·정비 이력)…');
+    ui.busy = true; render();
+    setTimeout(function () {
+      var det = L.detectColumns([VD.HEAD]);
+      var it = { fileName: '가상더미_프레스3대_2026-10-19~23 (2초)', result: { det: det, records: [], warnings: [] }, raw: true, sample: true, aoa: [VD.HEAD] };
+      VD.build(function (row) { it.aoa.push(row); });
+      clearRaw().then(function () {
+        db = L.emptyDb(); db.sample = true; db.sampleKind = 'virtual'; db.events = VD.events();
+        ui.pending = []; ui.press = ''; ui.month = ''; ui.spc = { press: '', die: -1, view: 'all', from: '', to: '', group: 0 }; zoneCache = {}; leadCache = null;
+        return commit([it]);
+      }).then(function () { location.hash = '#/lead'; });
+    }, 30);
+  }
+  /* 가상 2초 로그를 CSV 파일로(받은 로그와 같은 11열·따옴표) — 중계 서버 --csv 재생이나 다른 도구에서 시험할 때 */
+  function downloadVirtualCsv() {
+    toast('가상 2초 로그 CSV 를 만드는 중입니다(216,000행)…');
+    setTimeout(function () {
+      var parts = ['\ufeff' + window.PressSample.rawCsvLine(VD.HEAD) + '\r\n'], buf = [];
+      VD.build(function (row) { buf.push(window.PressSample.rawCsvLine(row)); if (buf.length >= 5000) { parts.push(buf.join('\r\n') + '\r\n'); buf = []; } });
+      if (buf.length) parts.push(buf.join('\r\n') + '\r\n');
+      download('가상더미_센서로그_2026-10-19~23.csv', new Blob(parts, { type: 'text/csv;charset=utf-8' }));
+    }, 30);
+  }
+  function askVirtual() { if ((!db.records.length && !rawRows()) || confirm('지금 데이터를 지우고 가상 더미 데이터(프레스 3대 × 5일 2초 로그 + 고장·정비·금형 교체 이력)를 불러올까요?')) loadVirtual(); }
   function askRawSample() { if ((!db.records.length && !rawRows()) || confirm('지금 데이터를 지우고 2초 로그 샘플(프레스 4대 × 3일)을 불러올까요?')) loadRawSample(); }
   function sampleItems() {
     var b = window.PressSample.build();
@@ -338,6 +456,9 @@
         h('div', { class: 'btn-row' },
           h('button', { type: 'button', class: 'btn', onclick: askSample }, '샘플 90일로 시작'),
           h('button', { type: 'button', class: 'btn', onclick: askRawSample }, '2초 로그 샘플(4대 × 3일)'),
+          h('button', { type: 'button', class: 'btn', onclick: askVirtual }, '가상 고장 데이터(3대 × 5일 + 이력)'),
+          h('button', { type: 'button', class: 'btn', onclick: downloadVirtualCsv }, '가상 고장 데이터 CSV 내려받기(2초 로그 약 26MB)'),
+          h('a', { class: 'btn', href: 'samples/' + encodeURIComponent('가상_고장정비이력_2026-10-19~23.csv'), download: '' }, '가상 고장·정비 이력 CSV'),
           h('a', { class: 'btn', href: 'samples/' + encodeURIComponent('센서로그_샘플_2026-10-21.csv'), download: '' }, '2초 로그 샘플 CSV 내려받기'),
           h('a', { class: 'btn', href: 'samples/' + encodeURIComponent('프레스로그_샘플_2026-09.xlsx'), download: '' }, '샘플 엑셀 내려받기(9월)'),
           h('a', { class: 'btn', href: 'samples/' + encodeURIComponent('프레스로그_샘플_2026-10.csv'), download: '' }, '샘플 CSV 내려받기(10월)')),
@@ -347,6 +468,7 @@
           h('li', null, '타수는 「타수」 열이 있으면 그 값을, 없으면 같은 프레스의 「프레스 누적 타수」 차이를, 그것도 없으면 「금형 (누적) 타수」 차이를 씁니다. 「금형 타수」 열은 금형 교체 때 0 으로 돌아가는 누적 카운터로 읽습니다(받은 로그 확인).'),
           h('li', null, '같은 행(일자 + 시각 + 프레스 + 금형)을 다시 가져오면 새 값으로 바뀝니다. 같은 파일을 두 번 넣어도 두 번 세지 않습니다.'),
           h('li', null, 'CSV 는 UTF-8 과 한글 엑셀이 저장한 CP949(EUC-KR) 를 알아서 가려 읽습니다.'),
+          h('li', null, '「가상 고장 데이터」는 3차에 만든 가상 더미 값입니다(프레스 3대 × 10/19~23, 고장 3건·정비 3건·금형 교체 2건). 고장 전 이탈이 몇 시간·몇 타 먼저 나타나는지 「고장 전 이탈 맞춰 보기」에서 봅니다.'),
           h('li', null, '파일은 서버로 보내지 않고 이 브라우저 안에서만 읽습니다.')),
         h('p', { class: 'note progress', id: 'importProgress', 'aria-live': 'polite' }, ui.progress || ''),
         ui.errors.length ? h('details', { class: 'warn-list', open: true }, h('summary', null, '읽지 못했거나 건너뛴 파일 ' + ui.errors.length + '개'),
@@ -546,8 +668,8 @@
     if (presses.indexOf(ui.spc.press) < 0) { ui.spc.press = presses[0]; ui.spc.die = -1; }
     var s = raw[ui.spc.press], info = infoOf(ui.spc.press), O = P.cleanOpts(db.spc), win = spcWindow(s);
     var view = { from: win.from, to: win.to, dieIdx: ui.spc.die, groupSec: ui.spc.group };
-    var chans = chansOf(s);
-    var charts = chans.map(function (c) { return P.chartData(s, info, c, O, view); });
+    var z = zoneOf(ui.spc.press, s, info);
+    var charts = chartsFor(s, info, O, view, z), marks = marksFor(ui.spc.press);
 
     // 고르기
     var pSel = h('select', { 'aria-label': '프레스' }, presses.map(function (p) { return h('option', { value: p, selected: p === ui.spc.press }, p + (raw[p].type ? ' · ' + raw[p].type : '')); }));
@@ -576,33 +698,11 @@
         ' · 「최근 N분」은 로그 마지막 시각 기준입니다(새 파일을 넣으면 따라갑니다).'));
 
     // 마지막 값 카드
-    var lastCards = h('div', { class: 'lastcards' }, charts.map(function (d) {
-      var m = CH_META[d.channel], lv = 'none', st = '기준 없음';
-      if (d.lim && d.last) {
-        var v = d.last.v;
-        if (v > d.lim.ucl || v < d.lim.lcl) { lv = 'bad'; st = '관리선 밖'; }
-        else if (v > d.lim.uwl || v < d.lim.lwl) { lv = 'warn'; st = '경고선 밖'; }
-        else { lv = 'ok'; st = '관리선 안'; }
-      }
-      var ev = d.events.length;
-      return h('div', { class: 'lastcard lv-' + lv },
-        h('div', { class: 'lc-top' }, h('span', { class: 'k' }, m.label), h('span', { class: 'pill lv-' + lv }, st)),
-        h('div', { class: 'v' }, d.last ? fmt(d.last.v) : '-', h('small', null, ' ' + m.unit)),
-        h('div', { class: 'note' }, d.last ? P.stampText(d.last.t, 'md') + ':' + P.stampText(d.last.t, 'time').slice(6) : ''),
-        d.lim ? h('div', { class: 'note' }, '중심선 ' + fmt(d.lim.center) + ' · 관리선 ' + fmt(d.lim.lcl) + ' ~ ' + fmt(d.lim.ucl)) : null,
-        h('div', { class: 'note' }, '이 구간 이탈 ' + (ev ? ev + '번(' + N(d.count.r1 + d.count.run9 + d.count.trend6 + d.count.two3) + '점)' : '없음')));
-    }));
+    var lastCards = h('div', { class: 'lastcards' }, charts.map(lastCard));
 
     // 관리도
-    var figs = h('div', { class: 'spc-charts' }, charts.map(function (d) {
-      var m = CH_META[d.channel];
-      var ds = P.downsample(d.cs.t, d.values, d.flags, d.i0, 600, 2000);
-      var cap = m.label + ' (' + m.unit + ')' + (ui.spc.group ? ' — ' + (ui.spc.group / 60) + '분 평균' : '') + (d.lim ? ' · σ ' + fmt(d.lim.sigma, 4) + (d.lim.method === 'mr' ? ' (MR̄/1.128)' : ' (표본 표준편차)') : ' · 기준 구간 값이 모자라 관리선을 못 그림');
-      var f = C.spcFigure(cap, { ds: ds, lim: d.lim, base: d.base, from: win.from, to: win.to, warn: O.warnLines, unit: m.unit, color: m.color, gapSec: Math.max(O.gapSec, ui.spc.group * 3) });
-      if (ds.violCount > ds.viol.length) f.appendChild(h('p', { class: 'note' }, '이탈점이 ' + N(ds.violCount) + '개라 그래프에는 칸마다 가장 먼 점만 그렸습니다. 전부는 아래 목록·엑셀에 있습니다.'));
-      if (!ds.raw) f.appendChild(h('p', { class: 'note' }, N(d.values.length) + '점을 ' + ds.buckets.length + '칸으로 줄여 그림(칸마다 평균·최소·최대) — 이탈점은 줄이지 않고 모두 빨간 점으로 표시. 구간을 좁히면 원값이 그대로 보입니다.'));
-      return f;
-    }));
+    var figs = h('div', { class: 'spc-charts' }, charts.map(function (d) { return chartFig(d, win, O, ui.spc.group, marks); }));
+    var tempD = charts.filter(function (d) { return d.zone; })[0];
 
     // 타수
     var r = P.rangeIdx(s, win.from, win.to), w = P.strokeWindow(s, info, r[0], r[1]);
@@ -626,19 +726,20 @@
 
     // 이탈 목록
     var evs = [];
-    charts.forEach(function (d) { d.events.forEach(function (e) { evs.push({ ch: d.channel, e: e, lim: d.lim }); }); });
+    charts.forEach(function (d) { d.events.forEach(function (e) { evs.push({ ch: d.channel, e: e, lim: d.lim, zone: d.zone }); }); });
     evs.sort(function (a, b) { return b.e.from - a.e.from; });
     var evBox = h('section', { class: 'card' }, h('h2', null, '이탈 목록 (' + N(evs.length) + '번)'),
-      h('p', { class: 'note' }, '바로 이어진 이탈점은 한 번으로 묶었습니다. 최근 것부터 · 화면에는 300번까지, 엑셀에는 전부.'),
+      h('p', { class: 'note' }, '바로 이어진 이탈점은 한 번으로 묶었습니다. 온도는 ±3σ 대신 「위험 구간」에 들어간 때입니다. 최근 것부터 · 화면에는 300번까지, 엑셀에는 전부.'),
       evs.length ? table(['채널', '시작', '끝', '점 수', '규칙', '가장 먼 값', '중심선에서', '방향'], evs.slice(0, 300).map(function (x) {
         var m = CH_META[x.ch];
-        return { cls: 'lv-row', cells: [m.label, P.stampText(x.e.from), x.e.to > x.e.from ? P.stampText(x.e.to, 'time') : '', N(x.e.n), x.e.rules.join(', '), fmt(x.e.peak) + ' ' + m.unit, (x.e.z > 0 ? '+' : '') + fmt(x.e.z, 1) + 'σ', x.e.side === 'up' ? '높음' : '낮음'] };
+        return { cls: 'lv-row', cells: [m.label, P.stampText(x.e.from), x.e.to > x.e.from ? P.stampText(x.e.to, 'time') : '', N(x.e.n), x.e.rules.join(', '), fmt(x.e.peak) + ' ' + m.unit,
+          x.e.zone ? '위험 ' + fmt(x.zone.dangerAt, 1) + m.unit + ' 넘음' : (x.e.z > 0 ? '+' : '') + fmt(x.e.z, 1) + 'σ', x.e.side === 'up' ? '높음' : '낮음'] };
       }), { num: [0, 0, 0, 1, 0, 1, 1, 0] }) : h('p', { class: 'note' }, '이 구간에는 켜 둔 규칙에 걸린 점이 없습니다.'),
       h('div', { class: 'btn-row', style: 'margin-top:10px' }, h('button', { type: 'button', class: 'btn', onclick: function () { exportSpc(s, charts, evs, w, win); } }, '엑셀로 내려받기(이탈 목록·관리 한계·정지·리셋)')));
 
     return [pageHead('실시간', '실시간 관리도 — ' + ui.spc.press, '전류·전압·온도·진동을 2초 값 그대로 시간순으로 그리고, 기준 구간의 평균(중심선)과 ±3σ 관리선(UCL/LCL)으로 벗어남을 봅니다.',
       h('a', { class: 'btn', href: '#/import' }, '로그 더 넣기')),
-      controls, h('h2', { class: 'sec' }, '마지막 값'), lastCards, figs, spcRulesCard(O, s, info), stroke, evBox];
+      controls, h('h2', { class: 'sec' }, '마지막 값'), lastCards, figs, zoneCard(ui.spc.press, s, info, z, tempD), spcRulesCard(O, s, info), stroke, evBox];
   }
   function fmt(v, d) {
     if (v == null || !isFinite(v)) return '-';
@@ -655,7 +756,7 @@
   }
   function spcRulesCard(O, s, info) {
     var method = h('select', { 'aria-label': 'σ 계산' }, h('option', { value: 'sd', selected: O.method === 'sd' }, '표본 표준편차 (기본)'), h('option', { value: 'mr', selected: O.method === 'mr' }, '이동범위 MR̄ ÷ 1.128 (I-MR)'));
-    var mode = h('select', { 'aria-label': '기준 구간' }, h('option', { value: 'firstN', selected: O.baseMode === 'firstN' }, '처음 N개'), h('option', { value: 'range', selected: O.baseMode === 'range' }, '기준 기간 지정'));
+    var mode = h('select', { 'aria-label': '기준 구간' }, h('option', { value: 'all', selected: O.baseMode === 'all' }, '데이터가 있는 전체 구간 (기본)'), h('option', { value: 'firstN', selected: O.baseMode === 'firstN' }, '처음 N개'), h('option', { value: 'range', selected: O.baseMode === 'range' }, '기준 기간 지정'));
     var nIn = h('input', { type: 'number', min: 10, step: 1, value: O.baseN, inputmode: 'numeric', 'aria-label': '처음 몇 개' });
     var bf = h('input', { type: 'datetime-local', step: 1, value: O.baseFrom || P.toLocalInput(s.t[0]), 'aria-label': '기준 시작' });
     var bt = h('input', { type: 'datetime-local', step: 1, value: O.baseTo || P.toLocalInput(Math.min(s.t[s.n - 1], s.t[0] + 3600)), 'aria-label': '기준 끝' });
@@ -669,8 +770,9 @@
     var br = P.baseRange(s, info, O, ui.spc.die);
     return h('section', { class: 'card', id: 'spcRules' }, h('h2', null, '관리도 기준'),
       h('ul', { class: 'note explain' },
-        h('li', null, h('strong', null, '중심선·관리선'), ' — 기준 구간 값의 평균이 중심선, 평균 ± 3σ 가 관리선(UCL·LCL)입니다. 지금 기준 구간: ' + (isFinite(br.from) ? P.stampText(br.from) + ' ~ ' + P.stampText(br.to) + ' (' + N(br.n) + '개)' : '없음') + (br.short ? ' — 값이 N개보다 적어 있는 만큼 썼습니다' : '') + '. 그래프의 옅은 띠입니다.'),
-        h('li', null, h('strong', null, '기준 구간 = 처음 1,800개(2초 간격 1시간)가 기본'), ' — 설비가 정상이던 때로 골라 주세요(예열이 끝난 뒤, 금형 교체 직후 등). 다른 구간을 기준으로 삼고 싶으면 「기준 기간 지정」.'),
+        h('li', null, h('strong', null, '중심선·관리선'), ' — 기준 구간 값의 평균이 중심선, 평균 ± 3σ 가 관리선(UCL·LCL)입니다. 지금 기준 구간: ' + (isFinite(br.from) ? P.stampText(br.from) + ' ~ ' + P.stampText(br.to) + ' (' + N(br.n) + '개)' : '없음') + (br.short ? ' — 값이 N개보다 적어 있는 만큼 썼습니다' : '') + (br.mode === 'all' ? '.' : '. 그래프의 옅은 띠입니다.')),
+        h('li', null, h('strong', null, '기준 구간 = 데이터가 있는 전체 구간이 기본'), ' (수강생 결정 10-27) — 넣은 로그 전부(정지 구간 제외)로 평균·σ 를 잡습니다. 「처음 N개」(2차 기본, 1,800개 = 1시간)나 「기준 기간 지정」(예열이 끝난 뒤·정비 직후 등 정상이던 때)으로 바꿀 수 있습니다. 고장 직전처럼 이상한 구간까지 기준에 들어가면 σ 가 커져 늦게 잡힐 수 있습니다 — 「고장 전 이탈 맞춰 보기」에서 두 기준을 견줘 봅니다.'),
+        h('li', null, h('strong', null, '온도는 ±3σ 대신 3구간'), ' — 프레스는 돌수록 온도가 오르므로 「예열 · 안정 생산 · 위험」 구간 경계로 봅니다(아래 「온도 3구간 관리선」).'),
         h('li', null, h('strong', null, 'σ 는 표본 표준편차가 기본'), ' — 이동범위(MR̄/1.128)는 하나씩 재는 값의 표준 관리도(I-MR) 방식이지만, 2초 값은 앞뒤 값이 거의 같아(자기상관) σ 가 매우 작게 잡힙니다. 받은 로그(3,600행)로 재 보니 이동범위 방식은 온도 3,425점·전류 2,520점이 관리선 밖으로 나왔고, 표본 표준편차는 0점이었습니다. 1분·5분 평균으로 묶어 볼 때는 이동범위도 쓸 만합니다.'),
         h('li', null, h('strong', null, '규칙'), ' — 1점 ±3σ 는 늘 봅니다. 「연속 9점 한쪽」 「연속 6점 증가·감소」는 2초 값에서는 정상이어도 아주 자주 걸려(받은 로그 전류 3,600점 중 3,086점이 연속 9점 한쪽) 기본은 꺼 두었습니다. 1분 평균으로 묶어 볼 때 켜 보세요.')),
       h('div', { class: 'form-grid' }, fld('σ 계산', method), fld('기준 구간', mode), fld('처음 몇 개', nIn, '2초 간격이면 1,800개 = 1시간'),
@@ -690,7 +792,11 @@
   function exportSpc(s, charts, evs, w, win) {
     var wb = XLSX.utils.book_new(), O = P.cleanOpts(db.spc);
     var a = [['프레스', '채널', '시작', '끝', '점 수', '규칙', '가장 먼 값', '단위', '중심선에서(σ)', '방향', '중심선', 'UCL', 'LCL']];
-    evs.slice().reverse().forEach(function (x) { var m = CH_META[x.ch]; a.push([s.press, m.label, P.stampText(x.e.from), P.stampText(x.e.to), x.e.n, x.e.rules.join(', '), L.round(x.e.peak, 4), m.unit, L.round(x.e.z, 2), x.e.side === 'up' ? '높음' : '낮음', L.round(x.lim.center, 4), L.round(x.lim.ucl, 4), L.round(x.lim.lcl, 4)]); });
+    evs.slice().reverse().forEach(function (x) {
+      var m = CH_META[x.ch], lm = x.lim;
+      a.push([s.press, m.label, P.stampText(x.e.from), P.stampText(x.e.to), x.e.n, x.e.rules.join(', '), L.round(x.e.peak, 4), m.unit, x.e.zone ? null : L.round(x.e.z, 2), x.e.side === 'up' ? '높음' : '낮음',
+        lm ? L.round(lm.center, 4) : null, lm ? L.round(lm.ucl, 4) : x.zone ? x.zone.dangerAt : null, lm ? L.round(lm.lcl, 4) : null]);
+    });
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(a), '이탈 목록');
     var b = [['프레스', '채널', '단위', '묶어 보기', 'σ 계산', '기준 구간 시작', '기준 구간 끝', '기준 값 수', '중심선', 'σ', 'UCL(+3σ)', 'LCL(−3σ)', '+2σ', '−2σ', '보는 구간 시작', '보는 구간 끝', '±3σ 밖 점', '연속 9점', '연속 6점', '3점 중 2점']];
     charts.forEach(function (d) { var m = CH_META[d.channel], l = d.lim || {}; b.push([s.press, m.label, m.unit, ui.spc.group ? ui.spc.group / 60 + '분 평균' : '2초 원값', O.method === 'mr' ? 'MR̄/1.128' : '표본 표준편차',
@@ -702,6 +808,14 @@
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(r), '금형 리셋');
     var hr = [['시각(시간 칸)', '친 타수', '기준 타수', '기준 대비', '기록된 시간(분)', '가동 시간(분)']]; w.hours.forEach(function (x) { hr.push([P.stampText(x.t), x.strokes, Math.round(x.expected), x.perf == null ? null : L.round(x.perf * 100, 1), L.round(x.covered / 60, 1), L.round(x.run / 60, 1)]); });
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(hr), '시간별 타수');
+    var td = charts.filter(function (d) { return d.zone; })[0];
+    if (td) {
+      var zw = td.zw, zr = [['프레스', '예열 끝(℃)', '위험 시작(℃)', '위험 경보까지(초)', '기준', '예열(초)', '안정 생산(초)', '위험(초)', '평균 예열 시간(분)']];
+      zr.push([s.press, td.zone.warmTop, td.zone.dangerAt, td.zone.holdSec, td.zone.auto ? '데이터로 잡은 기본값' : '설정한 값', Math.round(zw.sec[0]), Math.round(zw.sec[1]), Math.round(zw.sec[2]), zw.warmAvg == null ? null : L.round(zw.warmAvg / 60, 1)]);
+      zr.push([]); zr.push(['예열 시작', '시작 온도', '예열 끝 온도에 닿은 때', '걸린 시간(분)']);
+      zw.warmups.forEach(function (x) { zr.push([P.stampText(x.from), L.round(x.startTemp, 2), x.reached ? P.stampText(x.to) : x.already ? '이미 예열됨' : '닿지 않음', L.round(x.sec / 60, 1)]); });
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(zr), '온도 3구간');
+    }
     XLSX.writeFile(wb, '관리도_' + s.press + '_' + P.stampText(win.from).slice(0, 10) + '.xlsx');
   }
   /* 대시보드 — 2초 로그 마지막 값(프레스마다, 최근 1시간 기준) */
@@ -712,19 +826,19 @@
     return [h('h2', { class: 'sec' }, '2초 센서 — 마지막 값', h('a', { class: 'dp-more', href: '#/spc' }, '실시간 관리도')),
       h('div', { class: 'press-grid' }, presses.map(function (p) {
         var s = raw[p], info = infoOf(p), last = s.t[s.n - 1], view = { from: last - 3600, to: last };
-        var ds = chansOf(s).map(function (c) { return P.chartData(s, info, c, O, view); });
+        var ds = chartsFor(s, info, O, view, zoneOf(p, s, info));
         var r = P.rangeIdx(s, view.from, view.to), w = P.strokeWindow(s, info, r[0], r[1]);
         var outs = ds.reduce(function (a, d) { return a + d.events.length; }, 0);
-        var lastOut = ds.some(function (d) { return d.lim && d.last && (d.last.v > d.lim.ucl || d.last.v < d.lim.lcl); });
+        var lastOut = ds.some(function (d) { return d.zone ? d.last && D.classify(d.last.v, d.zone) === 2 : d.lim && d.last && (d.last.v > d.lim.ucl || d.last.v < d.lim.lcl); });
         var lv = lastOut ? 'bad' : outs ? 'warn' : 'ok';
         var stopNow = info.counted && isFinite(w.sinceStroke) && w.sinceStroke > O.stopSec;
         return h('article', { class: 'pcard lv-' + lv },
           h('div', { class: 'pcard-top' }, h('div', null, h('h3', null, p), h('div', { class: 'note' }, (s.type || '종류 미입력') + ' · ' + P.stampText(last))),
-            h('span', { class: 'pill lv-' + lv }, lastOut ? '관리선 밖' : outs ? '최근 1시간 이탈 ' + outs + '번' : '관리선 안')),
+            h('span', { class: 'pill lv-' + lv }, lastOut ? '관리선 밖·위험' : outs ? '최근 1시간 이탈 ' + outs + '번' : '관리선 안')),
           h('ul', { class: 'sens' }, ds.map(function (d) {
-            var m = CH_META[d.channel], bad = d.lim && d.last && (d.last.v > d.lim.ucl || d.last.v < d.lim.lcl);
+            var m = CH_META[d.channel], zc = d.zone && d.last ? D.classify(d.last.v, d.zone) : -1, bad = d.zone ? zc === 2 : d.lim && d.last && (d.last.v > d.lim.ucl || d.last.v < d.lim.lcl);
             return h('li', null, h('span', { class: 'k' }, m.label), h('span', { class: 'v' }, d.last ? fmt(d.last.v) + m.unit : '-'),
-              h('span', { class: 'note' }, d.lim ? fmt(d.lim.lcl) + ' ~ ' + fmt(d.lim.ucl) : '기준 없음'), bad ? pill('bad') : null);
+              h('span', { class: 'note' }, d.zone ? (zc >= 0 ? D.ZONES[zc].label + ' 구간' : '-') : d.lim ? fmt(d.lim.lcl) + ' ~ ' + fmt(d.lim.ucl) : '기준 없음'), bad ? pill('bad') : null);
           })),
           info.counted ? h('dl', { class: 'pstats' },
             h('dt', null, '최근 1시간 타수'), h('dd', null, N(w.strokes) + '타 · 기준 대비 ' + L.pctText(w.perf)),
@@ -732,6 +846,409 @@
             h('dt', null, '정지'), h('dd', null, w.stops.length ? w.stops.length + '번 · ' + P.durText(w.stops.reduce(function (a, x) { return a + x.sec; }, 0)) : '없음')) : null,
           h('div', { class: 'btn-row' }, h('button', { type: 'button', class: 'btn btn-sm', onclick: function () { ui.spc.press = p; ui.spc.die = -1; ui.spc.view = 60; location.hash = '#/spc'; } }, '관리도 보기')));
       }))];
+  }
+
+  /* ── 3차: 온도 3구간 관리선 카드 ─────────────
+     프레스는 계속 돌면 온도가 오르므로 ±3σ 대신 「예열 · 안정 생산 · 위험」 경계 두 개로 봅니다(수강생 요청 10-27). */
+  function zoneCard(p, s, info, z, td) {
+    var box = h('section', { class: 'card', id: 'zoneCard' }, h('h2', null, '온도 3구간 관리선 — ' + p));
+    if (!chansOf(s).some(function (c) { return c === 'temp'; })) { box.appendChild(h('p', { class: 'note' }, '이 로그에는 온도 값이 없습니다.')); return box; }
+    var der = derivedZone(p, raw[p] || s, raw[p] ? infoOf(p) : info), R = ruleOf();
+    box.appendChild(h('ul', { class: 'note explain' },
+      h('li', null, h('strong', null, '왜 3구간인가'), ' — 프레스는 돌기 시작하면 온도가 오르다가(예열) 일정한 온도에서 머물고(안정 생산), 냉각이 안 되면 그 위로 넘칩니다(위험). 오르는 것이 정상이라 평균 ± 3σ 로는 아침마다 이탈이 나므로, 온도 범위를 세 구간으로 나눠 봅니다.'),
+      h('li', null, h('strong', null, '기본값은 데이터로 잡음'), der ? ' — 기록이 30분 넘게 이어진 구간의 뒤쪽 절반(정지 제외, ' + N(der.n) + '개)의 중앙값 ' + fmt(der.stable, 2) + '℃ 를 안정 기준 온도로, 그 값들의 흩어짐 σs = ' + fmt(der.sigma, 3) + '℃ 로 잡았습니다. 예열 끝 = 안정 기준 − max(3σs, 2℃) = ' + fmt(der.warmTop, 1) + '℃, 위험 시작 = 안정 기준 + max(4σs, 3℃) = ' + fmt(der.dangerAt, 1) + '℃ (0.5℃ 단위).' + (der.basis === 'short' ? ' 30분 넘게 이어진 기록이 없어 있는 값 전부로 임시로 잡았습니다.' : '') : ' — 값이 모자라 잡지 못했습니다. 아래에 직접 넣어 주세요.'),
+      h('li', null, h('strong', null, '설비 기준이 있으면 그 값으로'), ' — 유압유 허용 온도·제조사 권장 범위처럼 정해진 값이 있으면 아래에 넣어 주세요. 프레스마다 따로 저장합니다.'),
+      h('li', null, h('strong', null, '경보'), ' — 위험 구간에 ' + (z ? z.holdSec : R.holdSec) + '초 넘게 머물면 경보. 예열 시간 = 기록이 다시 시작된 때(아침·점심 뒤)부터 예열 끝 온도에 처음 닿을 때까지.')));
+    if (z && td && td.zw) {
+      var zw = td.zw, tot = zw.total || 1;
+      var al = zw.dangers.filter(function (x) { return x.alarm; });
+      box.appendChild(h('div', { class: 'tiles' },
+        tile('예열', P.durText(zw.sec[0]), L.pctText(zw.sec[0] / tot) + ' · ' + fmt(z.warmTop, 1) + '℃ 아래'),
+        tile('안정 생산', P.durText(zw.sec[1]), L.pctText(zw.sec[1] / tot) + ' · ' + fmt(z.warmTop, 1) + ' ~ ' + fmt(z.dangerAt, 1) + '℃'),
+        tile('위험', P.durText(zw.sec[2]), L.pctText(zw.sec[2] / tot) + ' · ' + fmt(z.dangerAt, 1) + '℃ 위 · 경보 ' + al.length + '번'),
+        tile('예열 시간', zw.warmAvg == null ? '-' : '평균 ' + P.durText(zw.warmAvg), zw.warmMax == null ? '이 구간에 예열이 없음' : '가장 길게 ' + P.durText(zw.warmMax) + ' · ' + zw.warmups.filter(function (x) { return x.reached; }).length + '번')));
+      if (zw.warmups.length) box.appendChild(h('details', { open: zw.warmups.length <= 12 ? true : null }, h('summary', null, '예열 ' + zw.warmups.length + '번 (지금 보는 구간)'),
+        table(['시작', '시작 온도', '예열 끝 온도에 닿은 때', '걸린 시간'], zw.warmups.slice(-60).reverse().map(function (x) {
+          return [P.stampText(x.from), fmt(x.startTemp, 1) + '℃', x.reached ? P.stampText(x.to, 'time') : x.already ? '이미 예열됨' : x.open ? '아직 예열 중' : '닿지 않음', x.reached ? P.durText(x.sec) : x.already ? '0' : P.durText(x.sec) + '+'];
+        }), { num: [0, 1, 0, 1] })));
+      if (zw.dangers.length) box.appendChild(h('details', { open: true }, h('summary', null, '위험 구간 ' + zw.dangers.length + '번 (경보 ' + al.length + '번)'),
+        table(['들어간 때', '나온 때', '머문 시간', '가장 높은 값', '경보'], zw.dangers.slice(-100).reverse().map(function (x) {
+          return { cls: x.alarm ? 'row-bad' : null, cells: [P.stampText(x.from), P.stampText(x.to, 'time'), P.durText(x.sec), fmt(x.peak, 1) + '℃', x.alarm ? '경보(' + z.holdSec + '초 넘음)' : '짧게 — 경보 아님'] };
+        }), { num: [0, 0, 1, 1, 0] })));
+    }
+    var wIn = h('input', { type: 'number', step: 0.5, inputmode: 'decimal', value: z ? z.warmTop : '', 'aria-label': '예열 끝 온도' });
+    var dIn = h('input', { type: 'number', step: 0.5, inputmode: 'decimal', value: z ? z.dangerAt : '', 'aria-label': '위험 시작 온도' });
+    var hIn = h('input', { type: 'number', min: 0, step: 2, inputmode: 'numeric', value: z ? z.holdSec : R.holdSec, 'aria-label': '위험 경보까지(초)' });
+    var ex = h('input', { type: 'checkbox' }); ex.checked = R.excludeWarm;
+    box.appendChild(h('div', { class: 'form-grid', style: 'margin-top:12px' },
+      fld('예열 끝 온도(℃) — 이 아래는 예열', wIn, der ? '데이터 기본값 ' + fmt(der.warmTop, 1) + '℃' : null),
+      fld('위험 시작 온도(℃) — 이 위는 위험', dIn, der ? '데이터 기본값 ' + fmt(der.dangerAt, 1) + '℃' : null),
+      fld('위험 경보까지(초)', hIn, '위험 구간에 이만큼 넘게 머물면 경보(기본 30초)'),
+      h('div', { class: 'field span-all' }, h('span', null, '예열 중 다른 값'), h('div', { class: 'opt-grid' }, h('label', { class: 'opt' }, ex, h('span', null, h('span', { class: 't' }, '예열 구간의 전류·전압·진동 이탈은 빼기(기본)'), h('span', { class: 's' }, '차가울 때는 전류·진동이 평소와 달라 아침마다 이탈로 나옵니다')))))));
+    box.appendChild(h('div', { class: 'btn-row', style: 'margin-top:12px' },
+      h('button', { type: 'button', class: 'btn btn-primary', onclick: function () {
+        var w = Number(wIn.value), d = Number(dIn.value), hs = Number(hIn.value);
+        if (!(isFinite(w) && isFinite(d) && d > w)) { toast('위험 시작 온도가 예열 끝 온도보다 높아야 합니다.', true); return; }
+        db.zones[p] = { warmTop: w, dangerAt: d, holdSec: isFinite(hs) && hs >= 0 ? hs : 30 };
+        var r = D.cleanRule(db.pdm); r.excludeWarm = ex.checked; db.pdm = r;
+        leadCache = null; save(); toast(p + ' 온도 3구간 기준을 바꿨습니다.'); render();
+      } }, p + ' 기준 적용'),
+      h('button', { type: 'button', class: 'btn', onclick: function () { delete db.zones[p]; leadCache = null; save(); toast(p + ' 은(는) 데이터로 잡은 기본값을 씁니다.'); render(); } }, '데이터로 잡은 기본값으로')));
+    return box;
+  }
+
+  /* ── 3차: 고장 전 이탈 맞춰 보기(리드타임) ─────────────
+     고장 이력마다 그 앞(기본 24시간, 같은 프레스의 앞선 고장·정비 뒤부터) 안에 처음 울린 경보를 찾아 몇 시간·몇 타 먼저였는지 셉니다. */
+  var leadCache = null;
+  function leadData(excludePre) {
+    var ps = Object.keys(raw).sort(L.natCmp);
+    var key = ps.map(function (p) { return p + ':' + raw[p].n; }).join(',') + '|' + JSON.stringify(db.spc) + JSON.stringify(db.pdm) + JSON.stringify(db.zones) + JSON.stringify(db.events) + '|' + !!excludePre;
+    if (leadCache && leadCache[key]) return leadCache[key];
+    var infos = {}, zones = {};
+    ps.forEach(function (p) { infos[p] = infoOf(p); zones[p] = zoneOf(p, raw[p], infos[p]); });
+    var r = D.leadAnalysis({ series: raw, infos: infos, events: db.events, opts: db.spc, zones: zones, rule: db.pdm, excludePre: !!excludePre });
+    r.zones = zones;
+    if (!leadCache || Object.keys(leadCache).length > 4) leadCache = {};
+    leadCache[key] = r;
+    return r;
+  }
+  function hoursText(sec) { return sec == null ? '-' : sec >= 3600 ? fmt(sec / 3600, 1) + '시간' : P.durText(sec); }
+  var CLS_LABEL = { pre: '고장 전', during: '고장 중·직후', 'false': '헛경보 후보' };
+  function segsOf(s) {
+    var out = [], a = s.t[0];
+    for (var i = 1; i < s.n; i++) if (s.t[i] - s.t[i - 1] > 3600) { out.push([a, s.t[i - 1]]); a = s.t[i]; }
+    if (s.n) out.push([a, s.t[s.n - 1]]);
+    return out;
+  }
+  function pageLead() {
+    var head = pageHead('이력', '고장 전 이탈 맞춰 보기', '관리도의 이탈(경보)이 고장·정비 이력보다 몇 시간·몇 타 먼저 나타났는지 봅니다. 「이탈이 고장 전에 미리 보였나」를 확인해 관리선·경보 기준을 정하는 화면입니다.');
+    var ps = Object.keys(raw).sort(L.natCmp), out = [head];
+    if (db.sampleKind === 'virtual') out.push(h('p', { class: 'alert warn' }, h('strong', null, '가상 데이터입니다. '), '프레스 3대의 2초 로그·고장·정비·금형 교체 이력은 모두 지어낸 값입니다(수강생 결정 10-27). 실제 설비 로그와 고장 이력을 넣으면 같은 화면에서 실제 리드타임이 나옵니다.'));
+    if (!ps.length) {
+      out.push(h('section', { class: 'card empty' }, h('p', null, '아직 2초 센서 로그가 없습니다.'),
+        h('p', null, '가상 고장 데이터(프레스 3대 × 5일 + 이력)로 둘러보거나, 2초 로그를 가져온 뒤 아래에 고장·정비 이력을 넣어 주세요.'),
+        h('div', { class: 'btn-row', style: 'justify-content:center' }, h('button', { type: 'button', class: 'btn btn-primary', onclick: askVirtual }, '가상 고장 데이터로 시작'), h('a', { class: 'btn', href: '#/import' }, '데이터 가져오기로'))));
+      out.push(eventsCard(ps));
+      return out;
+    }
+    var R = ruleOf(), O = P.cleanOpts(db.spc);
+    var A1 = leadData(false), A2 = O.baseMode === 'all' ? leadData(true) : null, st = A1.stats;
+    var baseName = O.baseMode === 'all' ? '전체 구간' : O.baseMode === 'firstN' ? '처음 ' + N(O.baseN) + '개' : '기준 기간';
+    out.push(h('div', { class: 'tiles' },
+      tile('고장 이력', st.failures + '건', (db.events || []).length + '건 중 고장 · 2초 로그가 있는 프레스'),
+      tile('미리 잡은 고장', st.failures ? st.detected + ' / ' + st.failures : '-', '고장 전 ' + R.lookbackH + '시간 안에 경보가 울린 고장'),
+      tile('리드타임(중앙값)', hoursText(st.leadMedian), st.leadMin != null ? hoursText(st.leadMin) + ' ~ ' + hoursText(st.leadMax) + ' · 첫 경보 → 고장' : '경보가 앞서 울린 고장이 없음'),
+      tile('헛경보 후보', st.falseAlarms + '번', '어느 고장 앞에도 들지 않은 경보')));
+    if (A2) out.push(h('section', { class: 'card' }, h('h2', null, '관리선 기준 구간에 따라'),
+      h('p', { class: 'note' }, '기본(수강생 결정)은 「데이터가 있는 전체 구간」입니다. 이 경우 고장 직전의 이상한 값까지 평균·σ 에 들어가 σ 가 커지므로, 고장 전 구간(살펴본 시간 + 고장 정지 시간)을 기준에서 뺀 경우와 견줘 봅니다. 앞당겨 잡는 만큼 헛경보도 늘 수 있습니다.'),
+      table(['관리선 기준', '미리 잡은 고장', '리드타임 중앙값', '가장 짧게 ~ 길게', '타수(중앙값)', '헛경보 후보'], [A1, A2].map(function (a, i) {
+        var x = a.stats;
+        return [i ? '전체 구간 − 고장 전 구간' : '전체 구간 (지금 기본)', x.detected + ' / ' + x.failures, hoursText(x.leadMedian), x.leadMin != null ? hoursText(x.leadMin) + ' ~ ' + hoursText(x.leadMax) : '-', x.strokesMedian == null ? '-' : N(x.strokesMedian) + '타', x.falseAlarms + '번'];
+      }), { num: [0, 1, 1, 1, 1, 1] })));
+    // 고장마다
+    A1.failures.forEach(function (f) {
+      var s = raw[f.press], info = infoOf(f.press), z = A1.zones[f.press];
+      var card = h('section', { class: 'card lead-fail' }, h('h2', null, f.press + ' · ' + f.ev.at.slice(5, 16) + ' 고장 — ' + (f.ev.part || ''), f.ev.virtual ? h('span', { class: 'pill lv-none' }, '가상') : null),
+        h('p', null, f.first ? [h('strong', null, '첫 경보 ' + P.stampText(f.first.trigger) + ' · ' + CH_META[f.first.ch].label), ' — 고장 ', h('strong', null, hoursText(f.lead) + ' 전'), f.strokes != null ? ', ' + N(f.strokes) + '타 전' : '', '.']
+          : '살펴본 구간(' + P.stampText(f.from) + ' ~ 고장)에 경보가 없었습니다 — 이 고장은 관리도로 미리 잡지 못했습니다.' + (f.covered ? '' : ' (이 구간의 2초 로그가 모자랍니다)')),
+        h('p', { class: 'note' }, '살펴본 구간: ' + P.stampText(f.from) + ' ~ ' + P.stampText(f.at) + ' (고장 전 ' + R.lookbackH + '시간, 같은 프레스의 앞선 고장·정비가 있으면 그 뒤부터)' + (f.ev.note ? ' · 기록: ' + f.ev.note : '')),
+        table(['채널', '첫 경보', '고장까지', '타수', '이 구간 경보', '처음 벗어난 값'], ['current', 'voltage', 'temp', 'vib'].filter(function (c) { return s[c] && chansOf(s).indexOf(c) >= 0; }).map(function (c) {
+          var b = f.byChannel[c], cnt = f.alarms.filter(function (a) { return a.ch === c; }).length;
+          return b ? { cls: b.alarm === f.first ? 'row-bad' : null, cells: [CH_META[c].label, P.stampText(b.alarm.trigger), hoursText(b.lead), b.strokes == null ? '-' : N(b.strokes) + '타', cnt + '번', b.alarm.zone ? '위험 ' + fmt(z.dangerAt, 1) + '℃ 위 ' + fmt(b.alarm.peak, 1) + '℃' : fmt(b.alarm.peak) + CH_META[c].unit + ' (' + (b.alarm.z > 0 ? '+' : '') + fmt(b.alarm.z, 1) + 'σ)'] }
+            : [CH_META[c].label, '없음', '-', '-', '0번', '-'];
+        }), { num: [0, 0, 1, 1, 1, 0] }));
+      var ch = f.first ? f.first.ch : 'current';
+      var view = { from: Math.max(s.t[0], f.from), to: Math.min(s.t[s.n - 1], f.at + 1800), dieIdx: -1, groupSec: 60 };
+      var d = chartsFor(s, info, O, view, z).filter(function (x) { return x.channel === ch; })[0];
+      if (d) card.appendChild(chartFig(d, { from: view.from, to: view.to, noBase: true }, O, 60, marksFor(f.press)));
+      out.push(card);
+    });
+    // 시간 줄
+    out.push(h('section', { class: 'card' }, h('h2', null, '시간 줄 — 경보와 이력'),
+      h('p', { class: 'note' }, '가로축은 기록이 있는 시간만 이어 붙였습니다(밤·점심처럼 1시간 넘게 기록이 없는 때는 좁은 틈). 빨간 막대 = 고장 전에 울린 경보, 주황 = 헛경보 후보, 회색 = 고장 중·직후. 옅은 붉은 띠 = 고장 전 살펴본 구간, ▼ 고장 · ◆ 정비 · ■ 금형 교체. 막대에 마우스를 올리면 시각이 보입니다.'),
+      ps.map(function (p) {
+        var s = raw[p], wins = A1.failures.filter(function (f) { return f.press === p; });
+        var lanes = ['current', 'voltage', 'temp', 'vib'].filter(function (c) { return chansOf(s).indexOf(c) >= 0; }).map(function (c) {
+          return { label: CH_META[c].label, items: A1.alarms.filter(function (a) { return a.press === p && a.ch === c; }).map(function (a) {
+            return { from: a.from, to: a.to, cls: 'tl-' + a.cls, title: P.stampText(a.trigger) + ' 경보 · ' + CLS_LABEL[a.cls] + ' · ' + N(a.n) + '점' };
+          }) };
+        });
+        var evs = (db.events || []).filter(function (e) { return e.press === p; }).map(function (e) { return { t: P.parseStamp(e.at), kind: e.kind, label: e.part }; });
+        return h('figure', { class: 'fig' }, h('figcaption', null, p + (s.type ? ' · ' + s.type : '')), C.timeline({ segs: segsOf(s), lanes: lanes, events: evs, windows: wins.map(function (f) { return { from: f.from, to: f.at }; }), title: p + ' 경보와 이력' }));
+      })));
+    // 경보 목록
+    var al = A1.alarms.slice().sort(function (a, b) { return b.trigger - a.trigger; });
+    out.push(h('section', { class: 'card' }, h('h2', null, '경보 목록 (' + al.length + '번)'),
+      h('p', { class: 'note' }, '경보 = ' + (R.groupSec ? (R.groupSec / 60) + '분 평균' : '2초 값') + '이 ' + Math.round(R.winSec / 60) + '분 안에 ±3σ 밖으로 ' + R.minCount + '번 이상 나간 때(온도는 위험 구간에 ' + R.holdSec + '초 넘게 머문 때)' + (R.excludeWarm ? ' · 예열 구간 이탈은 뺌' : '') + '. 관리선 기준: ' + baseName + '.'),
+      al.length ? table(['프레스', '채널', '경보 시각', '처음 벗어난 때', '끝', '점 수', '가장 먼 값', '판정'], al.slice(0, 300).map(function (a) {
+        var m = CH_META[a.ch];
+        return { cls: a.cls === 'pre' ? 'row-bad' : a.cls === 'false' ? 'row-warn' : null, cells: [a.press, m.label, P.stampText(a.trigger), P.stampText(a.from, 'time'), P.stampText(a.to, 'time'), N(a.n), fmt(a.peak) + m.unit + (a.zone ? '' : ' (' + (a.z > 0 ? '+' : '') + fmt(a.z, 1) + 'σ)'), CLS_LABEL[a.cls] + (a.failure ? ' — ' + a.failure.ev.at.slice(5, 16) + ' ' + a.failure.ev.part : '')] };
+      }), { num: [0, 0, 0, 0, 0, 1, 1, 0] }) : h('p', { class: 'note' }, '경보가 없습니다.'),
+      h('div', { class: 'btn-row', style: 'margin-top:10px' }, h('button', { type: 'button', class: 'btn', onclick: function () { exportLead(A1, A2); } }, '엑셀로 내려받기(고장별 리드타임·경보 목록·이력)'))));
+    out.push(leadRulesCard(R));
+    out.push(eventsCard(ps));
+    return out;
+  }
+  function exportLead(A1, A2) {
+    var wb = XLSX.utils.book_new();
+    var f = [['프레스', '고장 일시', '내용', '살펴본 구간 시작', '첫 경보', '첫 경보 채널', '리드타임(시간)', '타수', '전류(시간 전)', '전압(시간 전)', '온도(시간 전)', '진동(시간 전)', '가상']];
+    A1.failures.forEach(function (x) {
+      var hr = function (c) { return x.byChannel[c] ? L.round(x.byChannel[c].lead / 3600, 2) : null; };
+      f.push([x.press, x.ev.at, x.ev.part, P.stampText(x.from), x.first ? P.stampText(x.first.trigger) : null, x.first ? CH_META[x.first.ch].label : null, x.lead == null ? null : L.round(x.lead / 3600, 2), x.strokes, hr('current'), hr('voltage'), hr('temp'), hr('vib'), x.ev.virtual ? '가상' : '']);
+    });
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(f), '고장별 리드타임');
+    var s = [['관리선 기준', '고장', '미리 잡음', '리드타임 중앙값(시간)', '최소(시간)', '최대(시간)', '타수 중앙값', '헛경보 후보']];
+    [A1, A2].forEach(function (a, i) { if (!a) return; var x = a.stats; s.push([i ? '전체 구간 − 고장 전 구간' : '지금 기준', x.failures, x.detected, x.leadMedian == null ? null : L.round(x.leadMedian / 3600, 2), x.leadMin == null ? null : L.round(x.leadMin / 3600, 2), x.leadMax == null ? null : L.round(x.leadMax / 3600, 2), x.strokesMedian, x.falseAlarms]); });
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(s), '요약');
+    var a = [['프레스', '채널', '경보 시각', '처음 벗어난 때', '끝', '점 수', '가장 먼 값', 'σ', '판정', '이어진 고장']];
+    A1.alarms.forEach(function (x) { a.push([x.press, CH_META[x.ch].label, P.stampText(x.trigger), P.stampText(x.from), P.stampText(x.to), x.n, L.round(x.peak, 3), x.zone ? null : L.round(x.z, 2), CLS_LABEL[x.cls], x.failure ? x.failure.ev.at + ' ' + x.failure.ev.part : '']); });
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(a), '경보 목록');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(D.eventsToAoa(db.events)), '고장·정비 이력');
+    XLSX.writeFile(wb, '고장전이탈_리드타임.xlsx');
+  }
+  function leadRulesCard(R) {
+    var lb = h('input', { type: 'number', min: 1, step: 1, value: R.lookbackH, 'aria-label': '고장 전 살펴볼 시간' });
+    var win = h('input', { type: 'number', min: 1, step: 1, value: Math.round(R.winSec / 60), 'aria-label': '경보 — 몇 분 안에' });
+    var mc = h('input', { type: 'number', min: 1, step: 1, value: R.minCount, 'aria-label': '경보 — 이탈 몇 번' });
+    var gp = h('select', { 'aria-label': '경보에 쓸 값' }, [[0, '2초 원값 (기본)'], [60, '1분 평균']].map(function (x) { return h('option', { value: String(x[0]), selected: x[0] === R.groupSec }, x[1]); }));
+    var boxes = ['current', 'voltage', 'temp', 'vib'].map(function (c) { var b = h('input', { type: 'checkbox' }); b.checked = !!R.channels[c]; return { id: c, el: b, label: h('label', { class: 'opt' }, b, h('span', { class: 't' }, CH_META[c].label)) }; });
+    return h('section', { class: 'card', id: 'leadRules' }, h('h2', null, '경보 · 리드타임 기준'),
+      h('ul', { class: 'note explain' },
+        h('li', null, '2초 값은 정상이어도 370개에 1개꼴로 ±3σ 를 넘습니다. 그래서 「몇 분 안에 몇 번」 넘을 때를 경보로 봅니다(기본 10분 안에 5번).'),
+        h('li', null, '고장 전 살펴볼 시간(기본 24시간) 안에서 처음 울린 경보를 「미리 보인 이탈」로 셉니다. 같은 프레스에 앞선 고장·정비가 있으면 그 뒤부터 봅니다.'),
+        h('li', null, '관리선 자체(중심선·σ·기준 구간)는 「실시간 관리도 → 관리도 기준」, 온도 경계는 「온도 3구간 관리선」에서 바꿉니다.')),
+      h('div', { class: 'form-grid' }, fld('고장 전 살펴볼 시간(시간)', lb), fld('경보 — 몇 분 안에', win), fld('경보 — ±3σ 밖 몇 번 이상', mc), fld('경보에 쓸 값', gp),
+        h('div', { class: 'field span-all' }, h('span', null, '경보로 볼 채널'), h('div', { class: 'opt-grid' }, boxes.map(function (b) { return b.label; })))),
+      h('div', { class: 'btn-row', style: 'margin-top:12px' },
+        h('button', { type: 'button', class: 'btn btn-primary', onclick: function () {
+          var ch = {}; boxes.forEach(function (b) { ch[b.id] = b.el.checked; });
+          db.pdm = D.cleanRule({ lookbackH: lb.value, winSec: Number(win.value) * 60, minCount: mc.value, groupSec: gp.value, channels: ch, holdSec: R.holdSec, excludeWarm: R.excludeWarm });
+          leadCache = null; save(); toast('경보 · 리드타임 기준을 바꿨습니다.'); render();
+        } }, '기준 적용'),
+        h('button', { type: 'button', class: 'btn', onclick: function () { db.pdm = {}; leadCache = null; save(); toast('기본값으로 되돌렸습니다.'); render(); } }, '기본값으로')));
+  }
+  function eventsCard(ps) {
+    var list = (db.events || []).slice().sort(function (a, b) { return a.at < b.at ? 1 : -1; });
+    var at = h('input', { type: 'datetime-local', step: 1, 'aria-label': '일시' });
+    var pr = h('input', { type: 'text', list: 'pressList', placeholder: 'P1', 'aria-label': '프레스' });
+    var dl = h('datalist', { id: 'pressList' }, ps.concat(Object.keys(db.presses)).filter(function (x, i, a) { return a.indexOf(x) === i; }).map(function (p) { return h('option', { value: p }); }));
+    var kd = h('select', { 'aria-label': '구분' }, D.KINDS.map(function (k) { return h('option', { value: k }, k); }));
+    var pt = h('input', { type: 'text', placeholder: '예: 주축 베어링 손상', 'aria-label': '내용' });
+    var dm = h('input', { type: 'number', min: 0, step: 1, value: 0, 'aria-label': '정지(분)' });
+    var file = h('input', { type: 'file', accept: '.xlsx,.xls,.csv' });
+    file.addEventListener('change', function () {
+      var f = file.files[0]; if (!f) return;
+      f.arrayBuffer().then(function (buf) {
+        var u8 = new Uint8Array(buf), wb = /\.csv$/i.test(f.name) ? XLSX.read(L.decodeCsv(u8).text, { type: 'string', raw: true }) : XLSX.read(u8, { type: 'array', cellDates: false });
+        var aoa = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: null });
+        var r = D.eventsFromAoa(aoa);
+        if (r.error) { toast(r.error, true); return; }
+        var keys = {}; (db.events || []).forEach(function (e) { keys[e.at + '|' + e.press + '|' + e.kind] = 1; });
+        var add = r.events.filter(function (e) { return !keys[e.at + '|' + e.press + '|' + e.kind]; });
+        db.events = (db.events || []).concat(add); leadCache = null; save();
+        toast('이력 ' + add.length + '건을 넣었습니다' + (r.events.length - add.length ? ' (같은 것 ' + (r.events.length - add.length) + '건 건너뜀)' : '') + (r.skipped ? ' · 못 읽은 행 ' + r.skipped : '') + '.'); render();
+      }).catch(function (e) { toast('읽지 못했습니다: ' + e.message, true); });
+      file.value = '';
+    });
+    return h('section', { class: 'card', id: 'events' }, h('h2', null, '고장 · 정비 · 금형 교체 이력 (' + list.length + '건)'),
+      list.length ? table(['일시', '프레스', '구분', '내용', '메모', '정지', ''], list.map(function (e) {
+        return { cls: e.kind === '고장' ? 'row-bad' : null, cells: [e.at, e.press, h('span', null, e.kind, e.virtual ? h('span', { class: 'pill lv-none tiny' }, '가상') : null), e.part || '-', e.note || '', e.downMin ? e.downMin + '분' : '-',
+          h('button', { type: 'button', class: 'btn btn-sm btn-danger', 'aria-label': e.at + ' ' + e.press + ' 이력 지우기', onclick: function () { if (!confirm(e.at + ' ' + e.press + ' ' + e.kind + ' 이력을 지울까요?')) return; db.events = db.events.filter(function (x) { return x !== e; }); leadCache = null; save(); render(); } }, '지우기')] };
+      }), { num: [0, 0, 0, 0, 0, 1, 0] }) : h('p', { class: 'note' }, '아직 없습니다. 아래에서 넣거나 엑셀·CSV(머리행: 일시 · 프레스 · 구분 · 내용 · 메모 · 정지(분))로 가져와 주세요.'),
+      h('h3', { style: 'margin-top:14px' }, '이력 넣기'),
+      h('div', { class: 'form-grid' }, fld('일시', at), fld('프레스', h('span', null, pr, dl)), fld('구분', kd), fld('내용', pt, '고장 부위·정비 내용·금형 이름'), fld('정지(분)', dm, '고장으로 멈춘 시간 — 그 동안의 경보는 「고장 중」으로 셉니다')),
+      h('div', { class: 'btn-row', style: 'margin-top:10px' },
+        h('button', { type: 'button', class: 'btn btn-primary', onclick: function () {
+          var e = D.cleanEvent({ at: P.fromLocalInput(at.value), press: pr.value, kind: kd.value, part: pt.value, downMin: dm.value });
+          if (!e) { toast('일시와 프레스를 넣어 주세요.', true); return; }
+          db.events = (db.events || []).concat([e]); leadCache = null; save(); toast('이력을 넣었습니다.'); render();
+        } }, '이력 넣기'),
+        h('label', { class: 'btn' }, file, '엑셀·CSV 로 가져오기'),
+        h('button', { type: 'button', class: 'btn', onclick: function () { var wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(D.eventsToAoa(db.events)), '고장·정비 이력'); XLSX.writeFile(wb, '고장정비이력.xlsx'); } }, '엑셀로 내려받기'),
+        list.some(function (e) { return e.virtual; }) ? h('button', { type: 'button', class: 'btn', onclick: function () { if (!confirm('가상 이력만 지울까요?')) return; db.events = db.events.filter(function (e) { return !e.virtual; }); leadCache = null; save(); render(); } }, '가상 이력만 지우기') : null));
+  }
+
+  /* ── 3차: 실시간 연결 ─────────────
+     내장 시뮬레이터 · HTTP(S) 주소 받기(N초마다) · WebSocket. 받은 값은 이 브라우저 메모리에 최근 6시간만 두고(「2초 로그에 합치기」로 저장),
+     관리선은 그 프레스의 가져온 2초 로그가 있으면 그것으로 잡은 값을, 없으면 받은 값으로 잡습니다. 그 요청 말고는 아무것도 밖으로 보내지 않습니다. */
+  var live = { src: null, buf: LV.createBuffer({ keepSec: 6 * 3600 }), status: { state: 'stopped', msg: '' }, alarms: [], seen: {}, recv: [], lastRecv: NaN, rows: 0, unseen: 0, timer: null, kind: '', paintAt: 0, paintTimer: null, limCache: {}, frozen: {} };
+  function liveCfg() {
+    var c = db.live || {};
+    return { kind: c.kind === 'poll' || c.kind === 'ws' ? c.kind : 'sim', url: c.url || '', wsUrl: c.wsUrl || '', intervalSec: c.intervalSec > 0 ? c.intervalSec : 2, speed: c.speed > 0 ? c.speed : 1, prefill: c.prefill !== false };
+  }
+  function liveRunning() { return !!(live.src && live.src.running()); }
+  function liveStart(cfg) {
+    liveStop(true);
+    live.kind = cfg.kind; live.buf.clear(); live.alarms = []; live.seen = {}; live.recv = []; live.rows = 0; live.unseen = 0; live.lastRecv = NaN; live.limCache = {}; live.frozen = {};
+    var handlers = { onRows: liveOnRows, onStatus: function (st) { live.status = st; livePaintStatus(); }, since: function () { return live.buf.lastTime(); } };
+    if (cfg.kind === 'sim') live.src = LV.createSource('sim', { speed: cfg.speed, prefillMin: cfg.prefill ? 30 : 0 }, handlers);
+    else if (cfg.kind === 'poll') live.src = LV.createSource('poll', { url: cfg.url, intervalSec: cfg.intervalSec }, handlers);
+    else live.src = LV.createSource('ws', { url: cfg.wsUrl }, handlers);
+    live.src.start();
+    clearInterval(live.timer); live.timer = setInterval(livePaintStatus, 1000);
+  }
+  function liveStop(quiet) {
+    if (live.src) live.src.stop();
+    clearInterval(live.timer); live.timer = null;
+    if (!quiet) livePaintStatus();
+  }
+  function liveOnRows(rows, meta) {
+    meta = meta || {};
+    if (!meta.prefill) { var now = Date.now(); live.recv.push(now); if (live.recv.length > 30) live.recv.shift(); live.lastRecv = now; }
+    var a = live.buf.append(rows, P.cleanOpts(db.spc).gapSec);
+    live.rows += a.added;
+    if (a.added) liveCheckAlarms(a.presses, !!meta.prefill);
+    if (route().id === 'live') liveSchedulePaint(); else if (a.added) updateNavBadge();
+  }
+  /* 관리 한계 — 그 프레스의 가져온 2초 로그가 있으면 그것으로, 없으면 받기 시작한 처음 10분(300개 이상)으로 잡아 고정 */
+  function liveLims(p) {
+    if (!raw[p]) {
+      var fr = live.frozen[p] || (live.frozen[p] = {});
+      if (fr.lims) return fr.lims;
+      var s = live.buf.series(p); if (!s || s.n < 300) return null;
+      var si = P.strokeInfo(s, db.spc), o = P.cleanOpts(db.spc), lm = {};
+      o.baseMode = 'all';
+      P.CH.forEach(function (ch) { lm[ch] = P.chartData(s, si, ch, o, {}).lim; });
+      fr.lims = lm; fr.n = s.n; fr.from = s.t[0]; fr.to = s.t[s.n - 1];
+      return lm;
+    }
+    var key = raw[p].n + '|' + JSON.stringify(db.spc), c = live.limCache[p];
+    if (c && c.key === key) return c.lims;
+    var lims = {}, info = infoOf(p);
+    P.CH.forEach(function (ch) { if (ch !== 'temp' || !zoneOf(p, raw[p], info)) lims[ch] = P.chartData(raw[p], info, ch, db.spc, {}).lim; });
+    live.limCache[p] = { key: key, lims: lims };
+    return lims;
+  }
+  function liveCheckAlarms(presses, quiet) {
+    var R = ruleOf();
+    presses.forEach(function (p) {
+      var s = live.buf.series(p); if (!s || s.n < 30) return;
+      var info = P.strokeInfo(s, db.spc), z = zoneOf(p, s, info);
+      D.pressAlarms(s, info, db.spc, z, R, { lims: liveLims(p) || undefined }).forEach(function (a) {
+        var key = p + '|' + a.ch + '|' + a.trigger;
+        if (live.seen[key]) return;
+        live.seen[key] = 1;
+        live.alarms.unshift({ press: p, a: a, at: Date.now(), quiet: quiet });
+        if (!quiet) { live.unseen++; toast('경보 — ' + p + ' ' + CH_META[a.ch].label + (a.zone ? ' 위험 구간 ' + fmt(a.peak, 1) + '℃' : ' ±3σ 밖 ' + a.n + '번(' + (a.z > 0 ? '+' : '') + fmt(a.z, 1) + 'σ)') + ' · ' + P.stampText(a.trigger, 'time'), true); }
+      });
+    });
+    if (live.alarms.length > 300) live.alarms.length = 300;
+  }
+  function liveSchedulePaint() {
+    var wait = 700 - (Date.now() - live.paintAt);
+    if (live.paintTimer) return;
+    live.paintTimer = setTimeout(function () { live.paintTimer = null; live.paintAt = Date.now(); if (route().id === 'live') liveRefresh(); }, Math.max(0, wait));
+  }
+  function updateNavBadge() {
+    var a = document.querySelector('#nav a[href="#/live"] .t'); if (!a) return;
+    var b = a.querySelector('.nav-badge');
+    if (!live.unseen) { if (b) b.remove(); return; }
+    if (!b) { b = h('span', { class: 'nav-badge', title: '새 경보' }); a.appendChild(b); }
+    b.textContent = String(live.unseen);
+  }
+  var LIVE_STATE = { stopped: ['멈춤', 'none'], connecting: ['연결 중', 'warn'], live: ['받는 중', 'ok'], error: ['오류', 'bad'] };
+  function livePaintStatus() {
+    var el = document.getElementById('liveStatus'); if (!el) return;
+    var st = live.status || { state: 'stopped' }, lab = LIVE_STATE[st.state] || ['-', 'none'], info = live.src ? live.src.info : {};
+    var lastT = live.buf.lastTime(), nowW = VD.wallNow(), ago = isFinite(live.lastRecv) ? (Date.now() - live.lastRecv) / 1000 : NaN;
+    var iv = live.recv.length > 1 ? (live.recv[live.recv.length - 1] - live.recv[0]) / (live.recv.length - 1) / 1000 : NaN;
+    var lag = isFinite(lastT) && live.kind !== 'sim' ? nowW - lastT : NaN, gaps = live.buf.stat.gaps, stale = isFinite(ago) && liveRunning() && ago > Math.max(10, (liveCfg().intervalSec || 2) * 3);
+    el.innerHTML = '';
+    add(el, [
+      h('div', { class: 'ls-item' }, h('span', { class: 'k' }, '상태'), h('span', { class: 'pill lv-' + (stale ? 'warn' : lab[1]) }, stale ? '받는 것이 멈춤' : lab[0]), h('span', { class: 'note ls-msg' }, st.msg || '')),
+      h('div', { class: 'ls-item' }, h('span', { class: 'k' }, '마지막 수신'), h('span', { class: 'v' }, isFinite(ago) ? (ago < 1 ? '방금' : Math.round(ago) + '초 전') : '-'), h('span', { class: 'note' }, isFinite(iv) ? '받는 간격 평균 ' + fmt(iv, 1) + '초' : '')),
+      h('div', { class: 'ls-item' }, h('span', { class: 'k' }, '마지막 데이터 시각'), h('span', { class: 'v' }, isFinite(lastT) ? P.stampText(lastT, 'md') + ':' + P.stampText(lastT, 'time').slice(6) : '-'), h('span', { class: 'note' }, isFinite(lag) ? '지금보다 ' + (lag >= 0 ? P.durText(lag) + ' 늦음' : P.durText(-lag) + ' 빠름(시계 차이)') : live.kind === 'sim' ? '시뮬레이터 시계' : '')),
+      h('div', { class: 'ls-item' }, h('span', { class: 'k' }, '받은 행'), h('span', { class: 'v' }, N(live.rows)), h('span', { class: 'note' }, '프레스 ' + live.buf.presses().length + '대' + (live.buf.stat.dup ? ' · 같은 시각 ' + N(live.buf.stat.dup) + '행 건너뜀' : '') + (live.buf.stat.old ? ' · 지난 시각 ' + N(live.buf.stat.old) + '행 건너뜀' : ''))),
+      h('div', { class: 'ls-item' }, h('span', { class: 'k' }, '시간 틈(기록 끊김)'), h('span', { class: 'v' }, gaps.length + '번'), h('span', { class: 'note' }, gaps.length ? '마지막 ' + gaps[gaps.length - 1].press + ' ' + P.stampText(gaps[gaps.length - 1].from, 'time') + '부터 ' + P.durText(gaps[gaps.length - 1].sec) : P.cleanOpts(db.spc).gapSec + '초 넘게 비면 셈')),
+      h('div', { class: 'ls-item' }, h('span', { class: 'k' }, '요청 · 오류'), h('span', { class: 'v' }, live.kind === 'sim' ? '-' : N(info.requests || info.okCount || 0) + ' · ' + N(info.errors || 0)), h('span', { class: 'note' }, info.lastErr ? '마지막 오류: ' + info.lastErr : live.kind === 'sim' ? '밖으로 나가는 요청 없음' : ''))]);
+    var btn = document.getElementById('liveToggle');
+    if (btn) btn.textContent = liveRunning() ? '멈추기' : '연결 시작';
+  }
+  function liveRefresh() {
+    var body = document.getElementById('liveBody'); if (!body) return;
+    live.unseen = 0; updateNavBadge();
+    livePaintStatus();
+    var ps = live.buf.presses();
+    body.innerHTML = '';
+    if (!ps.length) { add(body, h('section', { class: 'card empty' }, h('p', null, liveRunning() ? '값을 기다리는 중입니다…' : '「연결 시작」을 누르면 받은 값이 여기에 2초마다 이어 그려집니다.'))); return; }
+    if (ps.indexOf(ui.live.press) < 0) ui.live.press = ps[0];
+    var p = ui.live.press, s = live.buf.series(p), info = P.strokeInfo(s, db.spc), O = P.cleanOpts(db.spc), z = zoneOf(p, s, info), lims = liveLims(p);
+    var last = s.t[s.n - 1], win = { from: Math.max(s.t[0], last - ui.live.winMin * 60), to: last, noBase: true };
+    var charts = chartsFor(s, info, O, { from: win.from, to: win.to, dieIdx: -1, groupSec: 0, lims: lims || undefined }, z);
+    var pSeg = h('div', { class: 'seg seg-sm' }, ps.map(function (x) { return h('button', { type: 'button', class: 'btn btn-sm' + (x === p ? ' on' : ''), 'aria-pressed': x === p ? 'true' : 'false', onclick: function () { ui.live.press = x; liveRefresh(); } }, x); }));
+    var wSeg = h('div', { class: 'seg seg-sm' }, [5, 10, 30, 60].map(function (m) { return h('button', { type: 'button', class: 'btn btn-sm' + (m === ui.live.winMin ? ' on' : ''), 'aria-pressed': m === ui.live.winMin ? 'true' : 'false', onclick: function () { ui.live.winMin = m; liveRefresh(); } }, '최근 ' + m + '분'); }));
+    var r = P.rangeIdx(s, win.from, win.to), w = P.strokeWindow(s, info, r[0], r[1]);
+    var al = live.alarms.filter(function (x) { return !x.quiet; });
+    add(body, [
+      h('section', { class: 'card live-pick' }, h('div', { class: 'live-pick-row' }, h('div', { class: 'field' }, h('span', null, '프레스'), pSeg), h('div', { class: 'field' }, h('span', null, '보는 구간(밀려가는 창)'), wSeg)),
+        h('p', { class: 'note' }, '관리선: ' + (raw[p] ? '이 프레스의 가져온 2초 로그(' + N(raw[p].n) + '행)로 잡은 값 — 받는 동안 움직이지 않습니다.'
+          : lims ? '받기 시작한 처음 ' + N(live.frozen[p].n) + '개(' + P.stampText(live.frozen[p].from, 'time') + ' ~ ' + P.stampText(live.frozen[p].to, 'time') + ')로 잡아 고정한 값 — 정상일 때의 2초 로그를 가져오면 그것으로 잡습니다.'
+          : '받은 값이 300개(10분)가 되면 그때까지의 값으로 잡아 고정합니다. 지금은 받은 ' + N(s.n) + '개로 임시로 그립니다.') +
+          (z ? ' 온도 3구간: 예열 끝 ' + fmt(z.warmTop, 1) + '℃ · 위험 ' + fmt(z.dangerAt, 1) + '℃.' : ''))),
+      h('section', { class: 'card' }, h('h2', null, '경보 (' + al.length + '번)'),
+        al.length ? h('ul', { class: 'alarm-list' }, al.slice(0, 30).map(function (x) {
+          var a = x.a, m = CH_META[a.ch];
+          return h('li', { class: 'lv-bad' }, h('strong', null, P.stampText(a.trigger, 'time')), ' ' + x.press + ' · ' + m.label + ' — ',
+            a.zone ? '위험 구간 ' + P.durText(a.to - a.from) + ' 머묾, 가장 높게 ' + fmt(a.peak, 1) + '℃' : '±3σ 밖 ' + a.n + '번(가장 먼 값 ' + fmt(a.peak) + m.unit + ', ' + (a.z > 0 ? '+' : '') + fmt(a.z, 1) + 'σ)');
+        })) : h('p', { class: 'note' }, '아직 경보가 없습니다. 경보 = ' + Math.round(ruleOf().winSec / 60) + '분 안에 ±3σ 밖 ' + ruleOf().minCount + '번 이상 · 온도는 위험 구간 ' + (z ? z.holdSec : ruleOf().holdSec) + '초 넘게.' + (live.kind === 'sim' ? ' 위의 「고장 징후 넣기」로 시험해 볼 수 있습니다.' : ''))),
+      h('div', { class: 'lastcards' }, charts.map(lastCard)),
+      h('div', { class: 'spc-charts' }, charts.map(function (d) { return chartFig(d, win, O, 0, marksFor(p)); })),
+      info.counted ? h('section', { class: 'card' }, h('h2', null, '타수 — 최근 ' + ui.live.winMin + '분'), h('div', { class: 'tiles' },
+        tile('타수', N(w.strokes) + '타', '시간당 ' + N(w.perHour, 0) + '타'), tile('기준 대비', L.pctText(w.perf), O.cycleSec + '초에 1타'),
+        tile('지금', isFinite(w.sinceStroke) && w.sinceStroke > O.stopSec ? '정지 ' + P.durText(w.sinceStroke) + ' 째' : '가동 중', '마지막 타수 뒤 ' + (isFinite(w.sinceStroke) ? P.durText(w.sinceStroke) : '-')),
+        tile('금형', s.dies[s.die[s.n - 1]] || '-', w.resets.length ? '교체 ' + w.resets.map(function (x) { return x.fromDie + '→' + x.toDie; }).join(', ') : '이 구간 교체 없음'))) : null]);
+  }
+  function liveMerge() {
+    var ps = live.buf.presses(); if (!ps.length) { toast('합칠 값이 없습니다.', true); return; }
+    var n = 0, first = Infinity, lastT = -Infinity;
+    ps.forEach(function (p) { var s = live.buf.series(p); delete s.live; n += s.n; first = Math.min(first, s.t[0]); lastT = Math.max(lastT, s.t[s.n - 1]); raw[p] = P.mergeSeries(raw[p], s); delete rawInfo[p]; });
+    zoneCache = {}; leadCache = null; live.limCache = {}; live.frozen = {};
+    rebuildDaily(ps);
+    db.rawFiles = (db.rawFiles || []).concat([{ name: '실시간 연결(' + (live.kind === 'sim' ? '시뮬레이터 — 가상' : live.kind === 'poll' ? 'HTTP' : 'WebSocket') + ')', rows: n, skipped: 0, presses: ps.join(', '), from: P.stampText(first), to: P.stampText(lastT), at: new Date().toISOString().slice(0, 16).replace('T', ' ') }]);
+    saveRaw(ps).then(function () { save(); toast('받은 값 ' + N(n) + '행을 2초 로그에 합쳤습니다(' + ps.join(', ') + ').'); render(); });
+  }
+  function pageLive() {
+    var cfg = liveCfg(), kind = ui.live.kind || cfg.kind;
+    var seg = h('div', { class: 'seg seg-sm' }, [['sim', '내장 시뮬레이터(가상 값)'], ['poll', 'HTTP(S) 주소 받기'], ['ws', 'WebSocket']].map(function (x) {
+      return h('button', { type: 'button', class: 'btn btn-sm' + (kind === x[0] ? ' on' : ''), 'aria-pressed': kind === x[0] ? 'true' : 'false', onclick: function () { ui.live.kind = x[0]; render(); } }, x[1]);
+    }));
+    var url = h('input', { type: 'url', value: cfg.url, placeholder: 'http://localhost:8787/api/rows?since={since}', 'aria-label': '받을 주소', inputmode: 'url', spellcheck: 'false' });
+    var every = h('input', { type: 'number', min: 1, step: 1, value: cfg.intervalSec, 'aria-label': '몇 초마다' });
+    var wsUrl = h('input', { type: 'text', value: cfg.wsUrl, placeholder: 'ws://localhost:8787/ws', 'aria-label': 'WebSocket 주소', spellcheck: 'false' });
+    var speed = h('select', { 'aria-label': '빠르기' }, [[1, '실제 빠르기(2초마다 한 번)'], [10, '10배 빠르게(시험용)']].map(function (x) { return h('option', { value: String(x[0]), selected: x[0] === cfg.speed }, x[1]); }));
+    var pre = h('input', { type: 'checkbox' }); pre.checked = cfg.prefill;
+    var fields;
+    if (kind === 'sim') fields = h('div', { class: 'form-grid' }, fld('빠르기', speed), h('div', { class: 'field span-all' }, h('span', null, '시작할 때'), h('div', { class: 'opt-grid' }, h('label', { class: 'opt' }, pre, h('span', null, h('span', { class: 't' }, '앞 30분을 한꺼번에 채우기'), h('span', { class: 's' }, '관리선을 바로 잡을 수 있게'))))));
+    else if (kind === 'poll') fields = h('div', { class: 'form-grid' }, h('div', { class: 'span-all' }, fld('받을 주소(HTTP · HTTPS)', url, '주소의 {since} 는 마지막으로 받은 시각으로 바뀝니다(그 뒤 행만 받기). JSON({ "rows": [...] } 또는 행 배열) · CSV(머리행 포함) 둘 다 읽습니다.')), fld('몇 초마다', every, '설비가 2초마다 값을 내면 2초'));
+    else fields = h('div', { class: 'form-grid' }, h('div', { class: 'span-all' }, fld('WebSocket 주소(ws:// · wss://)', wsUrl, '서버가 보내는 메시지마다 JSON 한 행 또는 { "rows": [...] }')));
+    var injectRow = null;
+    if (kind === 'sim' && liveRunning() && live.kind === 'sim') {
+      var ip = h('select', { 'aria-label': '징후를 넣을 프레스' }, VD.PRESSES.map(function (p) { return h('option', { value: p.id }, p.id); }));
+      injectRow = h('div', { class: 'field', style: 'margin-top:12px' }, h('span', null, '고장 징후 넣기(시뮬레이터 — 경보가 뜨는지 시험)'),
+        h('div', { class: 'btn-row' }, ip, Object.keys(VD.FAULTS).map(function (k) {
+          return h('button', { type: 'button', class: 'btn btn-sm', onclick: function () { if (live.src.inject(ip.value, k)) toast(ip.value + ' — ' + VD.FAULTS[k].label + ' 을(를) 넣었습니다. 몇 분 안에 경보가 뜹니다.'); } }, VD.FAULTS[k].label);
+        })));
+    }
+    var toggle = h('button', { type: 'button', class: 'btn btn-primary', id: 'liveToggle', onclick: function () {
+      if (liveRunning()) { liveStop(); render(); return; }
+      var c = { kind: kind, url: url.value.trim() || cfg.url, wsUrl: wsUrl.value.trim() || cfg.wsUrl, intervalSec: Number(every.value) || 2, speed: Number(speed.value) || 1, prefill: pre.checked };
+      if (kind === 'poll' && !/^https?:\/\//i.test(c.url)) { toast('http:// 또는 https:// 로 시작하는 주소를 넣어 주세요.', true); return; }
+      if (kind === 'ws' && !/^wss?:\/\//i.test(c.wsUrl)) { toast('ws:// 또는 wss:// 로 시작하는 주소를 넣어 주세요.', true); return; }
+      if (kind === 'poll' && location.protocol === 'https:' && /^http:\/\//i.test(c.url) && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])([:/]|$)/i.test(c.url)) toast('https 페이지에서 http 주소는 브라우저가 막습니다(혼합 콘텐츠). https 주소를 쓰거나 중계 서버 주소로 페이지를 열어 주세요.', true);
+      db.live = { kind: c.kind, url: c.url, wsUrl: c.wsUrl, intervalSec: c.intervalSec, speed: c.speed, prefill: c.prefill }; save();
+      liveStart(c); render();
+    } }, liveRunning() ? '멈추기' : '연결 시작');
+    return [pageHead('실시간', '실시간 연결', '설비 값을 2초마다 받아 관리도에 바로 이어 그리고, 경보를 띄웁니다. 시험용 내장 시뮬레이터, 또는 중계 서버(HTTP·WebSocket) 주소에서 받습니다.'),
+      h('section', { class: 'card' }, h('h2', null, '받는 길'), seg, h('div', { style: 'margin-top:12px' }, fields), injectRow,
+        h('div', { class: 'btn-row', style: 'margin-top:12px' }, toggle,
+          h('button', { type: 'button', class: 'btn', onclick: liveMerge }, '받은 값을 2초 로그에 합치기(저장)'),
+          h('button', { type: 'button', class: 'btn', onclick: function () { if (!confirm('받은 값(메모리)을 비울까요? 2초 로그에 합친 것은 남습니다.')) return; live.buf.clear(); live.alarms = []; live.seen = {}; live.rows = 0; live.unseen = 0; live.frozen = {}; liveRefresh(); } }, '받은 값 비우기')),
+        h('ul', { class: 'note explain' },
+          h('li', null, h('strong', null, '밖으로 나가는 것'), ' — HTTP 방식은 넣은 주소로 GET 요청만 보냅니다(쿠키·로그인 정보·본문 없음). 받은 값은 이 브라우저 메모리에 최근 6시간만 두고, 「2초 로그에 합치기」를 누를 때만 이 브라우저(IndexedDB)에 저장합니다. 시뮬레이터는 요청이 없습니다.'),
+          h('li', null, h('strong', null, '설비에서 바로 받으려면'), ' — 브라우저는 Modbus·OPC UA 로 설비에 직접 붙을 수 없습니다. 설비(PLC·센서) → 게이트웨이(OPC UA · Modbus TCP · MQTT) → 작은 중계(Node-RED 또는 작은 서버, HTTP·WebSocket + CORS) → 이 페이지 순서로 잇습니다(기획서 12장). 시험용 중계: ', h('code', null, 'node tools/relay.mjs'), ' 를 켜고 주소에 ', h('code', null, 'http://localhost:8787/api/rows?since={since}'), '.'),
+          h('li', null, h('strong', null, '받는 형식'), ' — ', h('code', null, '{ "rows": [ { "time": "2026-10-27 10:00:02", "press": "P1", "die": "M-01", "pressCum": 1890112, "dieCum": 120, "current": 85.2, "voltage": 380.9, "temp": 44.8, "vib": 2.03 } ] }'), ' (표본: tools/sample-rows.json). 받은 로그 CSV 와 같은 한글 머리도 읽습니다.'))),
+      h('section', { class: 'card live-status', id: 'liveStatus', 'aria-live': 'polite' }),
+      h('div', { id: 'liveBody' })];
   }
 
   /* ── ① 금형 타수·교체 ───────────────────── */
@@ -1103,7 +1620,9 @@
   /* ── 라우터 ─────────────────────────────── */
   var PAGES = [
     { id: 'dash', no: '홈', t: '대시보드', s: '프레스 상태·금형 수명', fn: pageDash },
-    { id: 'spc', no: '실', t: '실시간 관리도', s: '2초 센서 ±3σ·타수·정지', fn: pageSpc },
+    { id: 'spc', no: '실', t: '실시간 관리도', s: '2초 센서 ±3σ·온도 3구간', fn: pageSpc },
+    { id: 'live', no: '연', t: '실시간 연결', s: '시뮬레이터·HTTP·WebSocket', fn: pageLive },
+    { id: 'lead', no: '이', t: '고장 전 이탈', s: '이력 맞춰 보기·리드타임', fn: pageLead },
     { id: 'import', no: '0', t: '데이터 가져오기', s: '로그 엑셀·CSV 여러 개', fn: pageImport },
     { id: 'die', no: '①', t: '금형 타수·교체', s: '수명 사용률·교체 예정일', fn: pageDie },
     { id: 'overhaul', no: '②', t: '오버홀 알림', s: '타수·일수 주기', fn: pageOverhaul },
@@ -1120,6 +1639,7 @@
     var nav = document.getElementById('nav'); nav.innerHTML = '';
     PAGES.forEach(function (x) {
       var badge = null;
+      if (x.id === 'live' && live.unseen) badge = h('span', { class: 'nav-badge', title: '새 경보' }, String(live.unseen));
       if (x.id === 'dash' && db.records.length) { var nb = A.statuses.filter(function (s) { return s.level === 'bad'; }).length; if (nb) badge = h('span', { class: 'nav-badge', title: '점검 필요 ' + nb + '대' }, String(nb)); }
       nav.appendChild(h('a', { href: '#/' + x.id, 'aria-current': x === p ? 'page' : null }, h('span', { class: 'no' }, x.no), h('span', { class: 't' }, x.t, badge), h('span', { class: 's' }, x.s)));
     });
@@ -1127,12 +1647,15 @@
       ? '기준일 ' + A.asOf + ' · 프레스 ' + A.statuses.length + '대 · 금형 ' + A.dies.length + '개 · 로그 ' + L.fmtN(db.records.length) + '행'
       : '데이터 없음';
     if (rawRows()) document.getElementById('dataChip').textContent += ' · 2초 로그 ' + L.fmtN(rawRows()) + '행';
+    if (liveRunning()) document.getElementById('dataChip').textContent += ' · 실시간 연결 중';
     var b = document.getElementById('sampleBanner');
     b.hidden = !db.sample;
-    if (db.sampleKind === 'raw') b.textContent = '지금 보시는 것은 2초 로그 가상 샘플입니다(프레스 P1~P4 × 10/19~10/21, 08~12시·13~17시). P2 10/21 오후 전류·온도 상승, P3 10/20 10:00 20분 정지와 10/21 14시대 진동 튐, P4 10/20 13:00 금형 M-07→M-08 교체, P4 10/21 오후 전압 조금 내려앉음(연속 9점 규칙으로 보임), P1 10/20 15:10 기록 끊김을 심어 두었습니다. 3일치라 일 단위 이상 감지는 「비교 못 함」으로 나옵니다.';
+    if (db.sampleKind === 'virtual') b.textContent = '지금 보시는 것은 가상 더미 데이터입니다(수강생 결정 10-27 — 실제 로그·고장 이력 대신). 프레스 P1~P3 × 10/19~10/23, 08~12시·13~17시 2초 로그와 고장 3건(P2 10/21 16:10 과열 정지 · P1 10/22 14:20 베어링 손상 · P3 10/23 11:10 금형 균열)·정비 3건·금형 교체 2건 이력을 지어 넣었습니다. 「고장 전 이탈」에서 경보가 고장보다 몇 시간 먼저 나타났는지 봅니다.';
+    else if (db.sampleKind === 'raw') b.textContent = '지금 보시는 것은 2초 로그 가상 샘플입니다(프레스 P1~P4 × 10/19~10/21, 08~12시·13~17시). P2 10/21 오후 전류·온도 상승, P3 10/20 10:00 20분 정지와 10/21 14시대 진동 튐, P4 10/20 13:00 금형 M-07→M-08 교체, P4 10/21 오후 전압 조금 내려앉음(연속 9점 규칙으로 보임), P1 10/20 15:10 기록 끊김을 심어 두었습니다. 3일치라 일 단위 이상 감지는 「비교 못 함」으로 나옵니다.';
     else b.textContent = '지금 보시는 것은 가상 샘플입니다(프레스 P1~P4 × 90일, 금형 M-01~M-08). 금형 M-05 수명 임박, P2 전류·온도 상승(마지막 2주), P4 오버홀 주기 지남을 일부러 심어 두었습니다. 실제 로그를 넣기 전에 「데이터 가져오기 → 모든 데이터 지우기」를 해 주세요.';
     main.innerHTML = '';
     add(main, p.fn());
+    if (p.id === 'live') liveRefresh();
     document.title = p.t + ' — 프레스·금형 예지보전';
     save();
   }

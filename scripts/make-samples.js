@@ -63,3 +63,25 @@ console.log('누적 행', recs.length, '기간', r.first, '~', r.last);
   if (P.stampText(s0.t[0]) !== first[0][0] || Math.abs(s0.current[0] - Number(first[0][6])) > 1e-3) throw new Error(name + ' 첫 행 값이 원본과 다름');
   console.log(name, '행', res.rows, '·', (bytes.length / 1048576).toFixed(1) + 'MB', '· 프레스', Object.keys(res.series).join(','));
 }
+
+// ── 3차: 가상 고장·정비 이력 CSV(samples/) · 실시간 연결 받는 형식 표본(tools/sample-rows.json·csv) ──
+// 다시 읽어(이력 → pdm.js eventsFromAoa · 표본 → live.js parsePayload) 건수가 같은지 확인합니다.
+{
+  const V = require('../js/virtual-data.js'), D = require('../js/pdm.js'), LV = require('../js/live.js'), P = require('../js/spc.js');
+  const q = c => { c = String(c == null ? '' : c); return /[",\r\n]/.test(c) ? '"' + c.replace(/"/g, '""') + '"' : c; };
+  const ev = D.eventsToAoa(V.events()), name = '가상_고장정비이력_2026-10-19~23.csv';
+  fs.writeFileSync(path.join(out, name), '﻿' + ev.map(r => r.map(q).join(',')).join('\r\n') + '\r\n', 'utf8');
+  const back = D.eventsFromAoa(P.parseCsvText(fs.readFileSync(path.join(out, name), 'utf8')));
+  if (back.events.length !== V.EVENTS.length || !back.events.every(e => e.virtual)) throw new Error(name + ' 다시 읽기 ' + back.events.length);
+  console.log(name, '이력', back.events.length, '건');
+  const tools = path.join(__dirname, '..', 'tools');
+  const sim = V.createSimulator({ warm: true, seed: 7 }), t0 = V.sec('2026-10-27 10:00:00'), rows = [];
+  for (let t = t0; t < t0 + 6; t += 2) sim.tick(t).forEach(r => rows.push(V.toJson(r)));
+  const doc = { _설명: '실시간 연결 받는 형식 표본(가상 값). rows 배열에 2초마다의 행. time 은 벽시계(yyyy-mm-dd hh:mm:ss). press·time 은 꼭, 나머지는 있는 만큼. 배열만 보내도 되고 한 행 객체만 보내도 됩니다.', rows };
+  fs.writeFileSync(path.join(tools, 'sample-rows.json'), JSON.stringify(doc, null, 2) + '\n');
+  const head = ['time', 'press', 'pressType', 'die', 'pressCum', 'dieCum', 'current', 'voltage', 'temp', 'vib'];
+  fs.writeFileSync(path.join(tools, 'sample-rows.csv'), [head.join(',')].concat(rows.map(r => head.map(k => q(r[k])).join(','))).join('\n') + '\n');
+  const a = LV.parsePayload(fs.readFileSync(path.join(tools, 'sample-rows.json'), 'utf8'), 'application/json'), b = LV.parsePayload(fs.readFileSync(path.join(tools, 'sample-rows.csv'), 'utf8'), 'text/csv');
+  if (a.rows.length !== 9 || b.rows.length !== 9) throw new Error('받는 형식 표본 다시 읽기 ' + a.rows.length + ' / ' + b.rows.length);
+  console.log('tools/sample-rows.json · .csv', '행', a.rows.length);
+}

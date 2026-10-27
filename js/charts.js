@@ -183,13 +183,24 @@
     pts.forEach(function (p) { var a = ds.raw ? p.v : p.min, b = ds.raw ? p.v : p.max; if (a < lo) lo = a; if (b > hi) hi = b; });
     ds.viol.forEach(function (p) { if (p.v < lo) lo = p.v; if (p.v > hi) hi = p.v; });
     if (lim) { lo = Math.min(lo, lim.lcl); hi = Math.max(hi, lim.ucl); }
+    var zn = opts.zones; // 온도 3구간 { warmTop, dangerAt } (3차)
+    if (zn) { lo = Math.min(lo, zn.warmTop - 1); hi = Math.max(hi, zn.dangerAt + 1); }
     var span = hi - lo || Math.abs(hi) * 0.1 || 1; lo -= span * 0.06; hi += span * 0.06;
     var plotW = W - padL - padR, plotH = H - padT - padB;
     function X(t) { return padL + (t - x0) / (x1 - x0) * plotW; }
     function Y(v) { return padT + (hi - v) / (hi - lo) * plotH; }
     var clip = 'c' + Math.random().toString(36).slice(2, 8);
     var defs = el('defs'); var cp = el('clipPath', { id: clip }); cp.appendChild(el('rect', { x: padL, y: padT, width: plotW, height: plotH })); defs.appendChild(cp); svg.appendChild(defs);
-    if (opts.base && isFinite(opts.base.from) && opts.base.to >= x0 && opts.base.from <= x1) {
+    if (zn) {
+      var yD = Y(zn.dangerAt), yW = Y(zn.warmTop);
+      [[padT, yD, 'zone-danger', '위험'], [yD, yW, 'zone-stable', '안정 생산'], [yW, padT + plotH, 'zone-warm', '예열']].forEach(function (b) {
+        var y1 = Math.max(padT, Math.min(padT + plotH, b[0])), y2 = Math.max(padT, Math.min(padT + plotH, b[1]));
+        if (y2 - y1 < 1) return;
+        svg.appendChild(el('rect', { x: padL, y: y1, width: plotW, height: y2 - y1, class: 'zone ' + b[2] }));
+        svg.appendChild(el('text', { x: padL + 6, y: Math.min(y2 - 4, y1 + 14), class: 'tick zone-label' }, b[3]));
+      });
+    }
+    if (opts.base && isFinite(opts.base.from) && opts.base.to >= x0 && opts.base.from <= x1 && !opts.noBase) {
       var bx = Math.max(padL, X(opts.base.from)), bx2 = Math.min(padL + plotW, X(opts.base.to));
       svg.appendChild(el('rect', { x: bx, y: padT, width: Math.max(2, bx2 - bx), height: plotH, class: 'base-zone' }));
       svg.appendChild(el('text', { x: bx + 4, y: padT + 14, class: 'tick' }, '기준 구간'));
@@ -234,6 +245,18 @@
         if (x[1] !== 'lim-warn') svg.appendChild(el('text', { x: padL + plotW + 4, y: y + 4, class: 'tick lim-label' + (x[1] === 'lim' ? ' bad' : '') }, x[2] + ' ' + fmtV(lim[x[0]], span)));
       });
     }
+    if (zn) [['dangerAt', '위험 ' + fmtV(zn.dangerAt, span)], ['warmTop', '예열 끝 ' + fmtV(zn.warmTop, span)]].forEach(function (x) {
+      var y = Y(zn[x[0]]);
+      svg.appendChild(el('line', { x1: padL, x2: padL + plotW, y1: y, y2: y, class: x[0] === 'dangerAt' ? 'lim' : 'zone-line' }));
+      svg.appendChild(el('text', { x: padL + plotW + 4, y: y + 4, class: 'tick lim-label' + (x[0] === 'dangerAt' ? ' bad' : '') }, x[1]));
+    });
+    (opts.marks || []).forEach(function (m) { // 고장·정비·금형 교체 같은 이력 시각(세로선)
+      if (!(m.t >= x0 && m.t <= x1)) return;
+      var x = X(m.t), ln = el('line', { x1: x, x2: x, y1: padT, y2: padT + plotH, class: 'mark mark-' + (m.cls || 'ev') });
+      ln.appendChild(el('title', null, stamp(m.t) + ' ' + (m.label || '')));
+      svg.appendChild(ln);
+      svg.appendChild(el('text', { x: Math.min(x + 3, padL + plotW - 4), y: padT + plotH - 6, class: 'tick mark-label', 'text-anchor': x + 3 > padL + plotW - 60 ? 'end' : 'start' }, m.short || m.label || ''));
+    });
     ds.viol.forEach(function (p) {
       var c = el('circle', { cx: X(p.t), cy: Y(p.v), r: 3.5, class: 'dot-bad viol' });
       c.appendChild(el('title', null, stamp(p.t) + ' · ' + fmtV(p.v, span) + unit));
@@ -253,10 +276,64 @@
     var lg = document.createElement('div'); lg.className = 'legend';
     lg.innerHTML = '<span class="lg"><i style="background:' + (opts.color || 'var(--series-1)') + '"></i>' + (opts.ds.raw ? '측정값' : '측정값(칸 평균 · 옅은 세로줄 = 칸 최소~최대)') + '</span>' +
       (opts.lim ? '<span class="lg"><i class="sw-center"></i>중심선</span><span class="lg"><i class="sw-lim"></i>±3σ 관리선</span>' + (opts.warn ? '<span class="lg"><i class="sw-warn"></i>±2σ 경고선</span>' : '') : '') +
-      '<span class="lg"><i class="sw-bad"></i>이탈점</span><span class="lg"><i class="sw-zone"></i>기준 구간</span>';
+      (opts.zones ? '<span class="lg"><i class="sw-zwarm"></i>예열</span><span class="lg"><i class="sw-zstable"></i>안정 생산</span><span class="lg"><i class="sw-zdanger"></i>위험</span>' : '') +
+      '<span class="lg"><i class="sw-bad"></i>' + (opts.zones ? '위험 구간 점' : '이탈점') + '</span>' + (opts.noBase || opts.zones ? '' : '<span class="lg"><i class="sw-zone"></i>기준 구간</span>') +
+      (opts.marks && opts.marks.length ? '<span class="lg"><i class="sw-mark"></i>고장·정비 이력</span>' : '');
     f.appendChild(lg);
     f.appendChild(spcChart(opts));
     return f;
   }
-  root.PressCharts = { chart: chart, figure: figure, sensorChart: sensorChart, sensorFigure: sensorFigure, spcChart: spcChart, spcFigure: spcFigure };
+  /* 이력 맞춰 보기 — 프레스 한 대의 시간 줄(가동 시간만 이어 붙임: 밤·점심처럼 1시간 넘게 기록이 없는 때는 좁은 틈으로)
+     opts: { segs:[[from,to],…] 기록이 있는 구간, lanes:[{label, items:[{from,to,cls,title}]}], events:[{t,kind,label}], windows:[{from,to}] 고장 전 살펴본 구간 } */
+  function timeline(opts) {
+    var W = 900, laneH = 26, padL = 64, padR = 12, padT = 22, gapW = 8;
+    var lanes = opts.lanes || [], H = padT + (lanes.length + 1) * laneH + 26;
+    var svg = el('svg', { viewBox: '0 0 ' + W + ' ' + H, class: 'chart timeline', role: 'img', 'aria-label': opts.title || '고장·정비 이력과 경보' });
+    var segs = (opts.segs || []).filter(function (g) { return g[1] > g[0]; });
+    if (!segs.length) { svg.appendChild(el('text', { x: W / 2, y: H / 2, 'text-anchor': 'middle', class: 'tick' }, '기록이 없습니다')); return svg; }
+    var total = segs.reduce(function (a, g) { return a + (g[1] - g[0]); }, 0), plotW = W - padL - padR - gapW * (segs.length - 1), k = plotW / total;
+    var starts = [], x = padL;
+    segs.forEach(function (g) { starts.push(x); x += (g[1] - g[0]) * k + gapW; });
+    function X(t) {
+      for (var i = 0; i < segs.length; i++) {
+        if (t < segs[i][0]) return i ? starts[i] - gapW / 2 : padL;
+        if (t <= segs[i][1]) return starts[i] + (t - segs[i][0]) * k;
+      }
+      return W - padR;
+    }
+    // 날짜 경계·틈
+    var lastDay = '';
+    segs.forEach(function (g, i) {
+      var d = stamp(g[0]).slice(5, 10).replace('-', '/');
+      if (i) svg.appendChild(el('line', { x1: starts[i] - gapW / 2, x2: starts[i] - gapW / 2, y1: padT - 4, y2: H - 22, class: 'tl-gap' }));
+      if (d !== lastDay) { svg.appendChild(el('text', { x: starts[i] + 2, y: padT - 8, class: 'tick' }, d.replace(/^0/, '').replace('/0', '/'))); lastDay = d; }
+    });
+    (opts.windows || []).forEach(function (w) {
+      var a = X(w.from), b = X(w.to);
+      svg.appendChild(el('rect', { x: a, y: padT, width: Math.max(1, b - a), height: lanes.length * laneH, class: 'tl-window' }));
+    });
+    lanes.forEach(function (ln, i) {
+      var y = padT + i * laneH;
+      svg.appendChild(el('line', { x1: padL, x2: W - padR, y1: y + laneH, y2: y + laneH, class: 'grid' }));
+      svg.appendChild(el('text', { x: padL - 6, y: y + laneH / 2 + 4, 'text-anchor': 'end', class: 'tick' }, ln.label));
+      ln.items.forEach(function (it) {
+        var a = X(it.from), b = X(it.to == null ? it.from : it.to);
+        var r = el('rect', { x: a, y: y + 5, width: Math.max(3, b - a), height: laneH - 10, rx: 2, class: 'tl-item ' + (it.cls || '') });
+        r.appendChild(el('title', null, it.title || ''));
+        svg.appendChild(r);
+      });
+    });
+    var ey = padT + lanes.length * laneH;
+    svg.appendChild(el('text', { x: padL - 6, y: ey + laneH / 2 + 4, 'text-anchor': 'end', class: 'tick' }, '이력'));
+    (opts.events || []).forEach(function (e) {
+      var xx = X(e.t), cls = e.kind === '고장' ? 'tl-fail' : e.kind === '금형 교체' ? 'tl-die' : 'tl-maint';
+      svg.appendChild(el('line', { x1: xx, x2: xx, y1: padT, y2: ey + laneH, class: 'tl-evline ' + cls }));
+      var mk = e.kind === '고장' ? el('path', { d: 'M' + (xx - 6) + ' ' + (ey + 6) + 'L' + (xx + 6) + ' ' + (ey + 6) + 'L' + xx + ' ' + (ey + 18) + 'Z', class: cls })
+        : el('rect', { x: xx - 4, y: ey + 8, width: 8, height: 8, class: cls, transform: e.kind === '정비' || e.kind === '오버홀' ? 'rotate(45 ' + xx + ' ' + (ey + 12) + ')' : '' });
+      mk.appendChild(el('title', null, stamp(e.t) + ' ' + e.kind + ' — ' + (e.label || '')));
+      svg.appendChild(mk);
+    });
+    return svg;
+  }
+  root.PressCharts = { chart: chart, figure: figure, sensorChart: sensorChart, sensorFigure: sensorFigure, spcChart: spcChart, spcFigure: spcFigure, timeline: timeline };
 })(window);

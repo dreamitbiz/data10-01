@@ -837,7 +837,7 @@
 
   /* ── 15. 저장 형식 ─────────────────────────────────────────── */
   function emptyDb() {
-    return { schemaVersion: SCHEMA_VERSION, records: [], files: [], presses: {}, dies: {}, rules: cleanRules({}), aiNotes: {}, aliases: { press: {}, die: {} }, maskNames: true, sample: false, spc: {}, rawFiles: [] };
+    return { schemaVersion: SCHEMA_VERSION, records: [], files: [], presses: {}, dies: {}, rules: cleanRules({}), aiNotes: {}, aliases: { press: {}, die: {} }, maskNames: true, sample: false, spc: {}, rawFiles: [], events: [], zones: {}, pdm: {}, live: {} };
   }
   function restoreDb(o) {
     var db = emptyDb();
@@ -856,7 +856,12 @@
     db.sample = !!o.sample;
     if (o.spc && typeof o.spc === 'object') db.spc = o.spc;
     if (Array.isArray(o.rawFiles)) db.rawFiles = o.rawFiles;
-    if (o.sampleKind === 'raw') db.sampleKind = 'raw';
+    if (o.sampleKind === 'raw' || o.sampleKind === 'virtual') db.sampleKind = o.sampleKind;
+    // 3차 — 고장·정비 이력, 온도 3구간 기준(프레스마다), 경보·리드타임 기준, 실시간 연결 설정
+    if (Array.isArray(o.events)) db.events = o.events.filter(function (e) { return e && e.at && e.press && e.kind; });
+    if (o.zones && typeof o.zones === 'object') Object.keys(o.zones).forEach(function (k) { var z = o.zones[k]; if (z && isFinite(z.warmTop) && isFinite(z.dangerAt)) db.zones[k] = { warmTop: +z.warmTop, dangerAt: +z.dangerAt, holdSec: isFinite(z.holdSec) ? +z.holdSec : 30 }; });
+    if (o.pdm && typeof o.pdm === 'object') db.pdm = o.pdm;
+    if (o.live && typeof o.live === 'object') db.live = o.live;
     return db;
   }
 
