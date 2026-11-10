@@ -8,6 +8,7 @@
 //   ③ 2초 로그 샘플(4대 × 3일) → P2 이탈·P4 금형 리셋·P3 정지 · 1분 평균 · 기준 바꾸기
 //   ④ 큰 CSV(BIG_CSV, 하루 43,200행 × 4대)를 나눠 읽는 동안 화면이 멈추지 않는지(가장 긴 멈춤) · 다시 열어도 남는지(IndexedDB)
 //   ⑤ 가상 고장 데이터(3대 × 5일 + 이력) → 고장 전 이탈(리드타임 3/3) · 온도 3구간 · 기준 바꾸기
+//   ⑤-2 머신러닝 · 라벨링(v2.1) — 이력 3건 · 라벨 띠 · 수동 라벨 · 이력 넣기/고치기/빼기 · 학습용 CSV
 //   ⑥ 실시간 연결 — 시뮬레이터(값이 이어 붙는지·밀려가는 창·고장 징후 → 경보)
 //   ⑦ 실시간 연결 — HTTP 주소 받기·WebSocket(중계 서버), file:// 페이지에서 HTTP 받기(CORS)
 // 순서로 누르고 JS 오류와 폭별 가로 넘침을 잽니다. BREAK=1 이면 일부러 넓은 상자를 넣어 넘침 검사가 잡는지 봅니다.
@@ -83,11 +84,17 @@ await page.locator('button', { hasText: '샘플 90일로 시작' }).first().clic
 await page.waitForTimeout(500);
 ok(await page.locator('#sampleBanner').isVisible(), '샘플 띠 보임');
 const pcs = await page.locator('.press-grid .pcard').evaluateAll(a => a.map(x => x.querySelector('h3').textContent + ':' + x.className.replace(/.*lv-/, '')));
-ok(pcs.join(' ') === 'P1:ok P2:bad P3:warn P4:bad', '대시보드 프레스 상태 그대로 (' + pcs.join(' ') + ')');
+ok(pcs.join(' ') === 'P1:ok P2:bad P3:ok P4:ok', '대시보드 프레스 상태 — 센서만(v2.1, 금형 · 오버홀 근거 없음) (' + pcs.join(' ') + ')');
+const dashT = await page.textContent('#main');
+ok(!/금형 수명|오버홀|정비 일정/.test(dashT), '대시보드에 금형 수명 · 오버홀 · 정비 일정 없음(v2.1)');
+const navT = await page.textContent('#nav');
+ok(!/금형 타수|오버홀 알림|월별 타수 보고서/.test(navT) && /머신러닝 · 라벨링/.test(navT), '왼쪽 메뉴 — 세 탭 빠지고 머신러닝 · 라벨링 있음');
+await go('#/die');
+ok(await page.evaluate(() => document.body.getAttribute('data-route')) === 'dash', '옛 주소 #/die 는 대시보드로');
 ok((await page.textContent('#main')).includes('아직 2초 센서 로그가 없습니다') === false, '대시보드에 빈 2초 로그 문구 없음');
 await go('#/spc');
 ok((await page.textContent('#main')).includes('아직 2초 센서 로그가 없습니다'), '실시간 관리도 — 2초 로그 없을 때 안내');
-await widths(['dash', 'import', 'die', 'overhaul', 'anomaly', 'report', 'ai', 'settings', 'spc'], [1280, 390]);
+await widths(['dash', 'import', 'anomaly', 'ml', 'ai', 'settings', 'spc'], [1280, 390]);
 
 console.log('② 수강생 형식 2초 로그 CSV — ' + path.basename(STUDENT));
 const r1 = await importFiles([STUDENT]);
@@ -218,6 +225,48 @@ await page.locator('#zoneCard button', { hasText: '데이터로 잡은 기본값
 await page.waitForTimeout(300);
 ok(/경보 1번/.test(await page.textContent('#zoneCard')), '데이터로 잡은 기본값으로 되돌림');
 await widths(['spc', 'dash'], [1280, 390]);
+
+console.log('⑤-2 머신러닝 · 라벨링 (v2.1)');
+await go('#/ml');
+await page.waitForTimeout(500);
+lt = await page.textContent('#main');
+ok(await page.locator('#mlLogs tbody tr').count() === 3, '가상 정비 · 고장 이력 3건(V-0001~0003)');
+ok(await page.locator('#mlView svg.chart.spc').count() === 4, '라벨 그림 4장(전압 · 전류 · 진동 · 온도)');
+ok(await page.locator('#mlView svg.chart.spc rect.lband-abnormal').count() >= 4, '그림에 이상 구간 띠');
+ok(/정상 · 이상 · 제외|라벨 분포/.test(lt) && /혼동|정확도/.test(lt), '라벨 분포 · 모델 정확도 보임');
+const segN = await page.locator('#mlView table tbody tr').count();
+await page.locator('#mlView button', { hasText: '이 구간 고르기' }).first().click();
+await page.waitForTimeout(300);
+await page.locator('#mlView select[aria-label="라벨"]').selectOption('2');
+await page.locator('#mlView button', { hasText: '이 구간에 라벨 붙이기' }).click();
+await page.waitForTimeout(500);
+ok(await page.locator('#mlView .pill.src-manual').count() >= 1, '수동 라벨 — 구간 표에 「수동」 표시 (구간 ' + segN + '개)');
+ok(await page.locator('#mlView svg.chart.spc rect.lband-manual').count() >= 4, '그림에 수동 라벨 테두리');
+await page.locator('#mlView button', { hasText: '되돌리기' }).first().click();
+await page.waitForTimeout(400);
+ok(await page.locator('#mlView .pill.src-manual').count() === 0, '수동 라벨 되돌리기');
+// 이력 한 줄 넣기 · 고치기 · 빼기
+await page.locator('#mlLogs input[aria-label="설비"]').fill('P3');
+await page.locator('#mlLogs input[aria-label="발견 일시"]').fill('2026-10-20T09:00');
+await page.locator('#mlLogs input[aria-label="조치 일시"]').fill('2026-10-20T09:30');
+await page.locator('#mlLogs input[aria-label="증상"]').fill('시험 증상');
+await page.locator('#mlLogs button', { hasText: '한 줄 넣기' }).click();
+await page.waitForTimeout(500);
+ok(await page.locator('#mlLogs tbody tr').count() === 4, '이력 한 줄 넣기 → 4건(정비 번호 자동)');
+await page.locator('#mlLogs tr', { hasText: '시험 증상' }).locator('button', { hasText: '고치기' }).click();
+await page.waitForTimeout(300);
+await page.locator('#mlLogs input[aria-label="원인"]').fill('시험 원인');
+await page.locator('#mlLogs button', { hasText: '고친 내용 저장' }).click();
+await page.waitForTimeout(500);
+ok((await page.textContent('#mlLogs')).includes('시험 원인'), '이력 고치기');
+await page.locator('#mlLogs tr', { hasText: '시험 증상' }).locator('button', { hasText: '빼기' }).click();
+await page.waitForTimeout(500);
+ok(await page.locator('#mlLogs tbody tr').count() === 3, '이력 빼기 → 3건');
+const [dl3] = await Promise.all([page.waitForEvent('download'), page.locator('button', { hasText: '학습용 CSV 내려받기' }).click()]);
+const csvPath = await dl3.path(), csvTxt = fs.readFileSync(csvPath, 'utf8'), csvLines = csvTxt.split('\r\n').filter(Boolean);
+ok(csvLines.length === 216001 && csvLines[0].includes('time,equipment_id,voltage,current,vibration,temperature,label,label_name,label_source,log_id'), '학습용 CSV 216,000행 + 머리행 (' + csvLines.length + ')');
+ok(csvTxt.includes(',1,abnormal,rule,V-0002'), 'CSV 에 이상 · 근거 V-0002');
+await widths(['ml'], [1280, 768, 390, 360]);
 
 console.log('⑥ 실시간 연결 — 시뮬레이터');
 await go('#/live');

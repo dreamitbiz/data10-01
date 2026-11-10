@@ -74,6 +74,12 @@ console.log('누적 행', recs.length, '기간', r.first, '~', r.last);
   const back = D.eventsFromAoa(P.parseCsvText(fs.readFileSync(path.join(out, name), 'utf8')));
   if (back.events.length !== V.EVENTS.length || !back.events.every(e => e.virtual)) throw new Error(name + ' 다시 읽기 ' + back.events.length);
   console.log(name, '이력', back.events.length, '건');
+  // v2.1 — 정비 · 고장 이력(maintenance_log 형식, 머신러닝 · 라벨링 화면에서 넣음) — 다시 읽어(label.js logsFromAoa) 3건 · 칸 8개 확인
+  const LB = require('../js/label.js'), mname = '가상_정비고장이력_maintenance_log.csv';
+  fs.writeFileSync(path.join(out, mname), '\ufeff' + LB.logsToAoa(LB.cleanLogs(V.mlog())).map(r => r.map(q).join(',')).join('\r\n') + '\r\n', 'utf8');
+  const mb = LB.logsFromAoa(P.parseCsvText(fs.readFileSync(path.join(out, mname), 'utf8')));
+  if (mb.logs.length !== V.MLOG.length || Object.keys(mb.map).length !== 8) throw new Error(mname + ' 다시 읽기 ' + mb.logs.length);
+  console.log(mname, '이력', mb.logs.length, '건');
   const tools = path.join(__dirname, '..', 'tools');
   const sim = V.createSimulator({ warm: true, seed: 7 }), t0 = V.sec('2026-10-27 10:00:00'), rows = [];
   for (let t = t0; t < t0 + 6; t += 2) sim.tick(t).forEach(r => rows.push(V.toJson(r)));
