@@ -213,7 +213,8 @@ window.AUTH_CONFIG = {
         "en": "HD CONSTRUCTION EQUIPMENT",
         "logo": "images/logo.png",
         "logoH": 24
-      }
+      },
+      "heroMode": "design"
     }
   }
 };
