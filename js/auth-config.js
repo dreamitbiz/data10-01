@@ -214,7 +214,18 @@ window.AUTH_CONFIG = {
         "logo": "images/logo.png",
         "logoH": 24
       },
-      "heroMode": "design"
+      "slides": [
+        {
+          "image": "images/slide-1.jpg"
+        },
+        {
+          "image": "images/slide-2.jpg"
+        },
+        {
+          "image": "images/slide-3.jpg"
+        }
+      ],
+      "heroMode": "slide"
     }
   }
 };
